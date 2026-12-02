@@ -50,6 +50,7 @@ class _Progress(QObject):
 
 class AnalysisPage(Page):
     live_changed = Signal(bool)  # идёт ли анализ трансляции
+    clip_added = Signal()        # в библиотеке появился новый клип
 
     def __init__(self, settings: SettingsManager, database: Database, presets: PresetManager):
         super().__init__("Stream Analysis")
@@ -169,6 +170,7 @@ class AnalysisPage(Page):
             lambda text: None if self._cancel.is_set() else self.status.setText(text)
         )
         self._progress.clip.connect(self._add_row)
+        self._progress.clip.connect(lambda _: self.clip_added.emit())
         self._progress.live.connect(self._show_live)
         self._update_buttons()
 

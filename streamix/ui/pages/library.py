@@ -7,10 +7,10 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QFile, QSize, QStandardPaths, Qt
+from PySide6.QtCore import QFile, QSize, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QMessageBox,
+    QAbstractItemView, QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
 )
 
@@ -52,6 +52,11 @@ class LibraryPage(Page):
         self.presets = presets
         self.settings = settings
         self._task = None
+        # Несколько клипов подряд объединяются в одно обновление.
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(400)
+        self._refresh_timer.timeout.connect(self._refresh_when_free)
         self.body.addWidget(label(
             "Отметьте, был ли момент действительно интересным. Двойной щелчок открывает просмотр.",
             "muted",
@@ -83,6 +88,10 @@ class LibraryPage(Page):
         for box in (self.category, self.sort):
             box.currentIndexChanged.connect(self._fill)
             filters.addWidget(box)
+        update_button = QPushButton("Обновить")
+        update_button.setToolTip("Перечитать список клипов")
+        update_button.clicked.connect(self.refresh)
+        filters.addWidget(update_button)
         self.body.addLayout(filters)
 
         columns = QHBoxLayout()
@@ -145,6 +154,19 @@ class LibraryPage(Page):
             text += " Чаще всего не нравится: " + ", ".join(common) + "."
         self.calibration.setText(text)
 
+    def schedule_refresh(self) -> None:
+        """Появился новый клип. Скрытая страница и так обновится при открытии."""
+        if self.isVisible():
+            self._refresh_timer.start()
+
+    def _refresh_when_free(self) -> None:
+        # Открытое окно (причины «Нет», редактор, просмотр) принадлежит строке таблицы
+        # или ссылается на неё: перестраивать список под ним нельзя.
+        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
+            self._refresh_timer.start()
+        else:
+            self.refresh()
+
     def refresh(self) -> None:
         self._summary()
         # Файлы, удалённые вручную, не показываются; ответы по ним остаются для обучения.
@@ -184,6 +206,9 @@ class LibraryPage(Page):
             self._clips, streamer, day, self.category.currentData(), self.search.text(),
             self.sort.currentData(),
         )
+        row = self.table.currentRow()
+        selected = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) if row >= 0 else None
+        scrolled = self.table.verticalScrollBar().value()
         self.table.setRowCount(0)
         self.table.setRowCount(len(clips))
         for row, clip in enumerate(clips):
@@ -203,6 +228,10 @@ class LibraryPage(Page):
             rating = Rating(self.database, clip["id"])
             rating.saved.connect(self._summary)
             self.table.setCellWidget(row, RATING_COLUMN, rating)
+        for row, clip in enumerate(clips):
+            if clip["id"] == selected:
+                self.table.selectRow(row)
+        self.table.verticalScrollBar().setValue(scrolled)
         self._show_statistics(streamer)
 
     def _show_statistics(self, streamer: str) -> None:
