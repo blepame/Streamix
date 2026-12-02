@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from streamix import cleanup
+from streamix import cleanup, library
 from streamix.core.database import Database
 from streamix.core.environment import format_size
 from streamix.core.settings import SettingsManager
@@ -99,6 +99,9 @@ class CleanupPanel:
             return ""
         if not root:
             self.status.setText("Папка сохранения не выбрана.")
+        else:
+            # Переименованный вручную клип не должен считаться удалённым.
+            library.relink_moved(self.database, root)
         return root
 
     def clear_cache(self) -> None:

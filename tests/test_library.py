@@ -52,6 +52,56 @@ class LibraryTest(unittest.TestCase):
             (2, 2, 1, 1, 10),
         )
 
+    def test_reused_name_keeps_the_old_answer(self):
+        first, path = self.add("Sky_001")
+        self.database.set_feedback(first, False, ("talk",))
+        path.unlink()
+        second, _ = self.add("Sky_001")  # то же имя снова свободно
+        self.assertNotEqual(first, second)
+        self.assertEqual([a.reasons for a in self.database.answers()], [("talk",)])
+        self.assertEqual(self.database.feedback(second), (None, ()))
+        self.assertEqual([c["id"] for c in self.database.existing_clips()], [second])
+
+        # То же при переименовании в освободившееся имя и ещё одном повторе.
+        third, other = self.add("other")
+        self.database.set_feedback(second, True)
+        path.unlink()
+        library.rename(self.database, third, other, "Sky_001")
+        self.assertEqual(len(self.database.answers()), 2)
+
+    def test_renamed_and_moved_files_are_found_again(self):
+        root = self.folder / "lib"
+        day = root / "Lists" / "Sky" / "2026-12-02"
+        day.mkdir(parents=True)
+
+        def clip(name, size):
+            path = day / f"{name}.mp4"
+            path.write_bytes(b"x" * size)
+            clip_id = self.database.add_clip(NewClip(
+                streamer="Sky", title=name, file_path=str(path), stream_date="2026-12-02",
+                duration=20, size_bytes=size, score=80, event_start=1, event_end=2,
+            ))
+            return clip_id, path
+
+        renamed, a = clip("a", 11)
+        moved, b = clip("b", 22)
+        _, twin1 = clip("t1", 33)
+        _, twin2 = clip("t2", 33)
+        _, gone = clip("gone", 44)
+        self.database.set_feedback(renamed, True)
+        a.rename(day / "Хороший.mp4")
+        b.rename(root / "Lists" / "Лучшее.mp4")
+        twin1.rename(day / "u1.mp4")  # два одинаковых по размеру: гадать нельзя
+        twin2.rename(day / "u2.mp4")
+        gone.unlink()
+        (self.folder / "outside.mp4").write_bytes(b"x" * 44)  # вне Lists не ищем
+        self.assertEqual(library.relink_moved(self.database, str(root)), 2)
+        titles = sorted(c["title"] for c in self.database.existing_clips())
+        self.assertEqual(titles, ["Лучшее", "Хороший"])
+        self.assertEqual(self.database.feedback(renamed), (True, ()))
+        self.assertEqual(library.relink_moved(self.database, str(root)), 0)
+        self.assertEqual(library.relink_moved(self.database, ""), 0)
+
     def test_rename(self):
         clip_id, path = self.add("a")
         _, other = self.add("b")
