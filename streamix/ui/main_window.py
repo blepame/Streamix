@@ -75,11 +75,18 @@ class MainWindow(QMainWindow):
         self.dashboard.choose_video.connect(self._choose_video)
         self.dashboard.start_live.connect(self._start_live)
         self.analysis.live_changed.connect(self.dashboard.set_live)
+        # Списки обновляются сразу, а не только при переходе на вкладку.
+        self.analysis.clip_added.connect(self.library_page.schedule_refresh)
+        self.analysis.clip_added.connect(self._refresh_dashboard)
         self.navigation.setCurrentRow(0)
 
         if settings.current.window_geometry:
             geometry = QByteArray.fromBase64(settings.current.window_geometry.encode("ascii", "ignore"))
             self.restoreGeometry(geometry)
+
+    def _refresh_dashboard(self) -> None:
+        if self.dashboard.isVisible():
+            self.dashboard.refresh()
 
     def _index(self, page) -> int:
         return next(i for i in range(self.stack.count()) if self.stack.widget(i).widget() is page)

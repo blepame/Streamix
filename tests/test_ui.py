@@ -61,6 +61,23 @@ class MainWindowTest(unittest.TestCase):
             self.assertTrue((root / "Лучший момент.mp4").exists())
             library.search.setText("")
             self.assertTrue(library.table.item(0, 0).text().startswith("Лучший момент"))
+            # Новый клип появляется в открытом списке сам, выбранная строка остаётся.
+            library.table.selectRow(0)
+            (root / "new.mp4").write_bytes(b"x")
+            database.add_clip(NewClip(
+                streamer="Sky", title="Новый", file_path=str(root / "new.mp4"),
+                stream_date="2026-12-02", duration=20, size_bytes=1, score=50,
+                event_start=1, event_end=2,
+            ))
+            window.analysis.clip_added.emit()
+            started = time.time()
+            while library.table.rowCount() != 2:
+                self.assertLess(time.time() - started, 5)
+                app.processEvents()
+                time.sleep(0.02)
+            selected = library.table.item(library.table.currentRow(), 0).text()
+            self.assertTrue(selected.startswith("Лучший момент"), selected)
+
             dialog = ReasonsDialog(("silent",), window)
             dialog.boxes["too_short"].setChecked(True)
             self.assertEqual(dialog.reasons(), ("silent", "too_short"))
