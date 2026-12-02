@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from streamix.clips import smart
@@ -12,6 +13,7 @@ from streamix.clips.banner import Banner, banner_graph
 from streamix.clips.composer import filter_graph
 from streamix.clips.presets import Preset
 from streamix.core.environment import NO_WINDOW, nvenc_works
+from streamix.media.ts import av_shift, is_ts, repack
 from streamix.media.probe import MediaError, MediaInfo, probe
 from streamix.media.runner import run_ffmpeg
 
@@ -113,10 +115,14 @@ def export_clip(
     else:
         encoders = ["nvenc", "software"] if nvenc_works(ffmpeg) else ["software"]
 
-    preset = smart.resolve(preset, ffmpeg, info, start, duration, cancel)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(output.stem + ".part.mp4")
+    repacked = output.with_name(output.stem + ".repack.part.mp4")
+    from_ts = is_ts(info.path)
     try:
+        if from_ts:  # иначе картинка отстанет от звука, см. media/ts.py
+            info = replace(info, path=repack(ffmpeg, info.path, repacked, info.duration, cancel))
+        preset = smart.resolve(preset, ffmpeg, info, start, duration, cancel)
         for encoder in encoders:
             command, total = build_command(
                 ffmpeg, info, start, duration, partial, preset, encoder, banner
@@ -129,7 +135,13 @@ def export_clip(
                     raise
                 log.warning("NVENC не справился, переключаюсь на программное кодирование")
         probe(ffprobe, partial)  # неполный или повреждённый файл вызовет ошибку
+        shift = av_shift(ffprobe, partial)
+        if abs(shift) > 0.1:
+            if from_ts:
+                raise MediaError(f"Картинка и звук клипа расходятся на {shift:.2f} с.")
+            log.warning("Дорожки клипа расходятся на %.2f с: %s", shift, output.name)
         os.rename(partial, output)  # на Windows не перезаписывает существующий файл
         return encoder
     finally:
         partial.unlink(missing_ok=True)
+        repacked.unlink(missing_ok=True)
