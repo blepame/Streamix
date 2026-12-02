@@ -18,6 +18,7 @@ from streamix.core.database import Database, NewClip
 from streamix.core.settings import Settings
 from streamix.detection.calibration import Calibrator
 from streamix.detection.events import Clip, confirmed, find_events, plan_clips
+from streamix.detection.formula import clip_metrics, rescore
 from streamix.media.probe import MediaError, MediaInfo
 from streamix.media.runner import Cancelled
 
@@ -80,6 +81,9 @@ def process_video(
             "laugh": audio.laugh, "shout": audio.shout, "voice": audio.excitement,
             "surprise": audio.surprise, "video": video.change,
         }, context={"speech": audio.speech})
+        series = (audio.loudness_db, audio.excitement, audio.speech, video.motion)
+        if settings.scoring_mode == "new":
+            events = rescore(events, series, info.duration)
         learner = Database(database_path)
         try:
             events = Calibrator(learner.answers()).apply(events)
@@ -124,6 +128,8 @@ def process_video(
                     banner_info=banner.description() if banner else None,
                     thumbnail_path=make_thumbnail(ffmpeg, target, total, settings.library_root),
                     features=clip.event.features,
+                    metrics={**clip_metrics(clip.start, clip.end, *series),
+                             "mode": settings.scoring_mode},
                 ))
                 report.saved += 1
                 on_clip(SavedClip(clip, target, clip_id))

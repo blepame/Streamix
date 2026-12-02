@@ -271,13 +271,20 @@ class LibraryPage(Page):
         path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить отчёт", str(Path(desktop) / name), "Архив (*.zip)"
         )
-        if path:
-            self.write_report(Path(path))
+        if not path:
+            return
+        answer = QMessageBox.question(
+            self, "Лента чата",
+            "Добавить в отчёт сообщения чата вокруг клипов?\n\n"
+            "Ники не сохраняются, но в тексте самих сообщений могут встретиться имена.",
+        )
+        self.write_report(Path(path), answer == QMessageBox.StandardButton.Yes)
 
-    def write_report(self, target: Path) -> None:
+    def write_report(self, target: Path, include_chat: bool = False) -> None:
         try:
             count = build_report(
-                self.database, self.settings.current, AppPaths.default().log_file, target
+                self.database, self.settings.current, AppPaths.default().log_file, target,
+                include_chat=include_chat,
             )
         except OSError as error:
             log.warning("Отчёт: %s", error)

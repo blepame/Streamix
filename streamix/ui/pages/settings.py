@@ -73,6 +73,10 @@ class SettingsPage(Page):
         for value, title in ENCODER_LABELS:
             self.encoder_box.addItem(title, value)
         form.addRow("Кодирование видео", self.encoder_box)
+        self.scoring_box = QComboBox()
+        self.scoring_box.addItem("Обычная", "classic")
+        self.scoring_box.addItem("Новая: речь, движение и смех в чате (проверяется)", "new")
+        form.addRow("Формула отбора", self.scoring_box)
         self.ffmpeg_edit = self._folder_row(form, "Папка FFmpeg (пусто — найти самому)")
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
         self.keep_sources.setToolTip("Примерно 20–40 МБ на клип в папке .sources")
@@ -103,6 +107,7 @@ class SettingsPage(Page):
             box.setKeyboardTracking(False)  # не сохранять недопечатанное число
             box.valueChanged.connect(self._changed)
         self.encoder_box.currentIndexChanged.connect(self._changed)
+        self.scoring_box.currentIndexChanged.connect(self._changed)
         for check in (self.keep_sources, self.require_evidence):
             check.toggled.connect(self._changed)
         for edit in (self.library_edit, self.ffmpeg_edit):
@@ -162,6 +167,7 @@ class SettingsPage(Page):
         for key, box in self.numbers.items():
             box.setValue(getattr(current, key))
         self.encoder_box.setCurrentIndex(self.encoder_box.findData(current.encoder))
+        self.scoring_box.setCurrentIndex(self.scoring_box.findData(current.scoring_mode))
         self._loading = False
 
     def save(self) -> None:
@@ -185,6 +191,7 @@ class SettingsPage(Page):
                 library_root=root,
                 ffmpeg_dir=folder,
                 encoder=self.encoder_box.currentData(),
+                scoring_mode=self.scoring_box.currentData(),
                 keep_sources=self.keep_sources.isChecked(),
                 require_evidence=self.require_evidence.isChecked(),
                 **{key: box.value() for key, box in self.numbers.items()},

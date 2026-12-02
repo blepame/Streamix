@@ -52,6 +52,7 @@ class Settings:
     theme: str = "classic"
     performance_mode: bool = False  # без анимаций, для слабых компьютеров
     require_evidence: bool = True  # клип только при смехе, крике или реакции чата
+    scoring_mode: str = "classic"  # classic или new (проверяемая формула)
     local_streamer: str = "Local"
 
     def normalized(self) -> "Settings":
@@ -65,6 +66,8 @@ class Settings:
                 low, high = LIMITS[field.name]
                 value = min(max(value, low), high)
             values[field.name] = value
+        if values["scoring_mode"] not in ("classic", "new"):
+            values["scoring_mode"] = "classic"
         if values["encoder"] not in ENCODERS:
             values["encoder"] = "auto"
         values["clip_max_seconds"] = max(values["clip_max_seconds"], values["clip_min_seconds"])

@@ -19,12 +19,13 @@ PER_HOP = int(FPS * HOP)
 @dataclass(frozen=True)
 class VideoSignals:
     change: np.ndarray  # 0..1
+    motion: np.ndarray  # сырая разница кадров, нужна для метрик клипа
 
 
 def signals_from_motion(motion: np.ndarray) -> VideoSignals:
     base = rolling_median(motion)
     # Порог растёт вместе с обычной подвижностью: в динамичной игре движение — норма.
-    return VideoSignals(smooth(ramp(motion, base * 1.8 + 4, base * 4 + 20)))
+    return VideoSignals(smooth(ramp(motion, base * 1.8 + 4, base * 4 + 20)), motion)
 
 
 def extract_motion(
@@ -62,4 +63,4 @@ def analyze_video(
     on_progress: Callable[[float], None] | None = None,
 ) -> VideoSignals:
     motion = extract_motion(ffmpeg, info, cancel, on_progress)
-    return signals_from_motion(np.array(motion)) if motion else VideoSignals(np.zeros(0))
+    return signals_from_motion(np.array(motion)) if motion else VideoSignals(np.zeros(0), np.zeros(0))
