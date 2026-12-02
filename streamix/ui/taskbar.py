@@ -22,6 +22,13 @@ RELAUNCH_COMMAND, RELAUNCH_ICON, RELAUNCH_NAME, USER_MODEL_ID = 2, 3, 4, 5
 _VT_LPWSTR = 31
 
 
+def relaunch_command() -> str:
+    """Чем Windows запустит программу из закреплённого значка."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return f'"{PROJECT / "run.bat"}"'
+
+
 class _Guid(ctypes.Structure):
     _fields_ = [("bytes", ctypes.c_ubyte * 16)]
 
@@ -65,7 +72,7 @@ def set_window_identity(window_handle: int) -> bool:
     if sys.platform != "win32":
         return False
     values = (
-        (RELAUNCH_COMMAND, f'"{PROJECT / "run.bat"}"'),
+        (RELAUNCH_COMMAND, relaunch_command()),
         (RELAUNCH_ICON, f"{ICON_FILE},0"),
         (RELAUNCH_NAME, "Streamix"),
         (USER_MODEL_ID, APP_ID),  # последним: после него Windows читает остальные

@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,10 +16,20 @@ class FFmpegStatus:
     nvenc: bool
 
 
+def bundled_tool_folders(app_folder: Path) -> list[Path]:
+    """Куда установщик кладёт FFmpeg: ffmpeg\bin или ffmpeg\<версия>\bin, новые версии первыми."""
+    root = app_folder / "ffmpeg"
+    return [root / "bin", *sorted(root.glob("*/bin"), reverse=True)]
+
+
 def find_tool(name: str, directory: str = "") -> str | None:
-    """Путь к программе: из указанной папки, иначе из PATH."""
+    """Путь к программе: из папки в настройках; иначе из папки установки, затем из PATH."""
     if directory:
         return shutil.which(name, path=directory)
+    if getattr(sys, "frozen", False):
+        for folder in bundled_tool_folders(Path(sys.executable).parent):
+            if found := shutil.which(name, path=str(folder)):
+                return found
     return shutil.which(name)
 
 

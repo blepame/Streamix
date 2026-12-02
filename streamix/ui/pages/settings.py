@@ -71,7 +71,7 @@ class SettingsPage(Page):
         for value, title in ENCODER_LABELS:
             self.encoder_box.addItem(title, value)
         form.addRow("Кодирование видео", self.encoder_box)
-        self.ffmpeg_edit = self._folder_row(form, "Папка FFmpeg (пусто — из PATH)")
+        self.ffmpeg_edit = self._folder_row(form, "Папка FFmpeg (пусто — найти самому)")
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
         self.keep_sources.setToolTip("Примерно 20–40 МБ на клип в папке .sources")
         form.addRow("Редактор клипов", self.keep_sources)

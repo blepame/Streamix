@@ -19,6 +19,15 @@
 > Проект в разработке. Нарезка и оформление работают, а вот отличать по-настоящему смешное
 > от просто шумного программа пока умеет плохо. Слов она не понимает.
 
+## Скачать
+
+Для обычной установки возьмите `StreamixSetup.exe` из
+[последнего релиза](https://github.com/blepame/Streamix/releases/latest) и запустите. Python ставить
+не нужно, FFmpeg установщик скачает сам. Нужен интернет.
+
+Программа не подписана, поэтому Windows может предупредить о неизвестном издателе:
+нажмите «Подробнее», затем «Выполнить в любом случае».
+
 ## Что умеет
 
 **Поиск моментов.** Смех и крик распознаются моделью YAMNet, громкость и движение сравниваются
@@ -107,6 +116,31 @@ New-Item -ItemType Directory -Force models; Invoke-WebRequest https://storage.go
 - Реклама Twitch оставляет в записи разрывы.
 - Распознавания речи и подключения внешних ИИ-сервисов пока нет.
 - После сбоя анализ начинается заново.
+
+## Сборка exe
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaginguild.ps1
+```
+
+Программа появится в `dist\Streamix\`. Это папка целиком, переносить нужно всю. FFmpeg в неё
+не входит и должен быть установлен отдельно.
+
+## Установщик
+
+Нужен [Inno Setup 7](https://jrsoftware.org/isdl.php). Сначала соберите exe, затем:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe" packaging\installer.iss
+```
+
+Появится `dist\StreamixSetup.exe`. Он даёт выбрать папку, ставит программу без прав
+администратора и скачивает FFmpeg 9.1 (сборка [gyan.dev](https://www.gyan.dev/ffmpeg/builds/),
+лицензия GPL), проверяя контрольную сумму. Для установки нужен интернет.
 
 ## Для разработчиков
 

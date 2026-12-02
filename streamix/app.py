@@ -2,6 +2,7 @@
 
 import ctypes
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from streamix.core.constants import APP_NAME
 from streamix.core.database import Database
 from streamix.core.logging_setup import setup_logging
+from streamix.core.migrate import migrate_from_store
 from streamix.core.paths import AppPaths
 from streamix.core.settings import SettingsManager
 from streamix.ui import animations
@@ -41,6 +43,10 @@ def run() -> int:
         paths = AppPaths.default()
         paths.ensure()
         setup_logging(paths.log_file)
+        if getattr(sys, "frozen", False) and not os.environ.get("STREAMIX_DATA_DIR"):
+            moved = migrate_from_store(paths)
+            if moved:
+                logging.info("Перенесены данные: %s", ", ".join(moved))
         settings = SettingsManager(paths.settings_file)
         database = Database(paths.database_file)
     except Exception as error:

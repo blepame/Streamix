@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 models/
 .claude/
+build/
+dist/
 *.log
 *.db
 *.db-*

@@ -1,11 +1,13 @@
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from streamix.core.database import MIGRATIONS, Database, NewClip
-from streamix.core.environment import format_size, free_space_bytes
+from streamix.core.environment import find_tool, format_size, free_space_bytes
 from streamix.core.settings import SettingsManager
 from streamix.core.twitch_url import parse_channel
 from streamix.detection.calibration import Answer, Calibrator, usable
@@ -156,6 +158,14 @@ class EnvironmentTest(TemporaryDirectoryTest):
     def test_free_space_for_missing_folder(self):
         self.assertGreater(free_space_bytes(str(self.folder / "not" / "yet")), 0)
         self.assertIsNone(free_space_bytes(""))
+
+    def test_installed_ffmpeg_is_preferred(self):
+        newest = self.folder / "ffmpeg/ffmpeg-9.1-essentials_build/bin"
+        newest.mkdir(parents=True)
+        (newest / "ffmpeg.exe").write_bytes(b"x")
+        with mock.patch.object(sys, "frozen", True, create=True),                 mock.patch.object(sys, "executable", str(self.folder / "Streamix.exe")):
+            self.assertEqual(Path(find_tool("ffmpeg")).parent, newest)
+        self.assertNotEqual(find_tool("ffmpeg") and Path(find_tool("ffmpeg")).parent, newest)
 
     def test_format_size(self):
         self.assertEqual(format_size(512), "512 Б")
