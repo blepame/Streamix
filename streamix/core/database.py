@@ -108,13 +108,26 @@ class Database:
     def schema_version(self) -> int:
         return self._connection.execute("PRAGMA user_version").fetchone()[0]
 
+    @staticmethod
+    def _release_path(executor, file_path: str, keep: int = 0) -> None:
+        """Освобождает путь, занятый записью об удалённом клипе.
+
+        Запись не стирается: в ней ответ пользователя и сигналы для обучения. Путь получает
+        пометку, которой не соответствует ни один файл.
+        """
+        executor.execute(
+            "UPDATE clips SET file_path = file_path || '|deleted-' || id "
+            "WHERE file_path = ? AND id != ?",
+            (file_path, keep),
+        )
+
     def add_clip(self, clip: NewClip) -> int:
         with self._connection, closing(self._connection.cursor()) as cursor:
             cursor.execute("INSERT OR IGNORE INTO streamers(name) VALUES (?)", (clip.streamer,))
             streamer_id = cursor.execute(
                 "SELECT id FROM streamers WHERE name = ?", (clip.streamer,)
             ).fetchone()[0]
-            cursor.execute("DELETE FROM clips WHERE file_path = ?", (clip.file_path,))
+            self._release_path(cursor, clip.file_path)
             banner = None
             if clip.banner_info is not None:
                 banner = json.dumps(clip.banner_info, ensure_ascii=False)
@@ -156,7 +169,7 @@ class Database:
     ) -> int:
         """Запись для копии клипа. Ответ пользователя не копируется, чтобы не учитываться дважды."""
         with self._connection:
-            self._connection.execute("DELETE FROM clips WHERE file_path = ?", (target,))
+            self._release_path(self._connection, target)
             return self._connection.execute(
                 """INSERT INTO clips(streamer_id, title, file_path, thumbnail_path, stream_date,
                        duration, size_bytes, score, category, event_start, event_end,
@@ -175,10 +188,7 @@ class Database:
 
     def rename_clip(self, clip_id: int, title: str, file_path: str) -> None:
         with self._connection:
-            # Запись об удалённом ранее файле с тем же именем мешает: путь уникален.
-            self._connection.execute(
-                "DELETE FROM clips WHERE file_path = ? AND id != ?", (file_path, clip_id)
-            )
+            self._release_path(self._connection, file_path, keep=clip_id)
             self._connection.execute(
                 "UPDATE clips SET title = ?, file_path = ? WHERE id = ?", (title, file_path, clip_id)
             )
@@ -215,6 +225,9 @@ class Database:
                    features, metrics, chat FROM clips JOIN streamers ON streamers.id = streamer_id
                ORDER BY clips.id"""
         ).fetchall()
+
+    def clip_files(self) -> list[sqlite3.Row]:
+        return self._connection.execute("SELECT id, file_path, size_bytes FROM clips").fetchall()
 
     def set_feedback(self, clip_id: int, liked: bool, reasons: tuple[str, ...] = ()) -> None:
         with self._connection:

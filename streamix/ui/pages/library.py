@@ -4,6 +4,7 @@ import collections
 import json
 import logging
 import os
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -168,6 +169,10 @@ class LibraryPage(Page):
             self.refresh()
 
     def refresh(self) -> None:
+        try:
+            library.relink_moved(self.database, self.settings.current.library_root)
+        except (OSError, sqlite3.Error) as error:
+            log.warning("Поиск переименованных клипов: %s", error)
         self._summary()
         # Файлы, удалённые вручную, не показываются; ответы по ним остаются для обучения.
         self._clips = self.database.existing_clips()

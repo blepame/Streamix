@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from streamix.core.constants import LISTS_DIR_NAME
 from streamix.core.database import Database
 
 SORTS = {
@@ -70,6 +71,43 @@ def statistics(clips: list) -> Statistics:
         liked=sum(c["liked"] == 1 for c in clips),
         disliked=sum(c["liked"] == 0 for c in clips),
     )
+
+
+def relink_moved(database: Database, library_root: str) -> int:
+    """Находит клипы, переименованные или перемещённые в Проводнике внутри Lists.
+
+    Совпадение — точный размер файла и ровно один подходящий файл и одна запись: при любой
+    неоднозначности ничего не меняется. Возвращает число восстановленных клипов.
+    """
+    if not library_root:
+        return 0
+    rows = database.clip_files()
+    missing: dict[int, list] = {}
+    for row in rows:
+        if row["size_bytes"] > 0 and not Path(row["file_path"].split("|")[0]).exists():
+            # Записи с пометкой удаления не восстанавливаются: их имя уже занял другой клип.
+            if "|" not in row["file_path"]:
+                missing.setdefault(row["size_bytes"], []).append(row)
+    folder = Path(library_root) / LISTS_DIR_NAME
+    if not missing or not folder.is_dir():
+        return 0
+    known = {os.path.normcase(row["file_path"]) for row in rows}
+    found: dict[int, list[Path]] = {}
+    for path in folder.rglob("*.mp4"):
+        if os.path.normcase(str(path)) in known or ".part." in path.name or ".edit-" in path.name:
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size in missing:
+            found.setdefault(size, []).append(path)
+    restored = 0
+    for size, paths in found.items():
+        if len(paths) == 1 and len(missing[size]) == 1:
+            database.rename_clip(missing[size][0]["id"], paths[0].stem, str(paths[0]))
+            restored += 1
+    return restored
 
 
 def rename(database: Database, clip_id: int, path: Path, title: str) -> Path:
