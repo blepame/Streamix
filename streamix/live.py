@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import date
@@ -26,7 +27,7 @@ from streamix.core.environment import NO_WINDOW, free_space_bytes
 from streamix.core.settings import Settings
 from streamix.detection.calibration import Calibrator
 from streamix.detection.events import (
-    CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events,
+    CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events, manual_event,
 )
 from streamix.media.probe import MediaError, probe
 from streamix.pipeline import SavedClip, optional_banner
@@ -40,6 +41,8 @@ WARMUP_SECONDS = 60     # раньше сравнивать не с чем
 SETTLE_SECONDS = 8      # чат запаздывает: даём ему дойти, прежде чем оценивать
 MIN_FREE_BYTES = 2 * 1024 ** 3
 BUFFER_DIR = ".streamix_buffer"
+MANUAL_TAIL = 2       # столько секунд после нажатия попадает в ручной клип
+TRIM_MARGIN = 10      # запас исходника по краям: в редакторе клип можно удлинить
 SOURCES_DIR = ".sources"
 BURST_CLIPS = 3         # столько клипов можно сохранить подряд
 REPEAT_GAP = 5          # пик ближе к прошлому клипу — тот же момент
@@ -115,25 +118,35 @@ class History:
             self.loudness, self.voice = self.loudness[extra:], self.voice[extra:]
             self.motion, self.sounds = self.motion[extra:], self.sounds[extra:]
 
-    def events(self, chat_messages) -> list[Event]:
-        """События во времени всей записи."""
-        if not len(self.loudness):
-            return []
+    def signals(self, chat_messages) -> tuple[dict, dict]:
+        """(сигналы для оценки, дополнительные) на сетке от self.start."""
         audio = signals_from_features(self.loudness, self.voice, self.sounds)
         chat = chat_signals(
             [replace(m, time=m.time - self.start) for m in chat_messages],
             len(self.loudness) * HOP,
         )
-        found = find_events({
+        return {
             "laugh": audio.laugh, "shout": audio.shout, "voice": audio.excitement,
             "surprise": audio.surprise, "video": signals_from_motion(self.motion).change,
             **chat,
-        }, context={"speech": audio.speech})
-        return [
-            replace(e, start=e.start + self.start, end=e.end + self.start,
-                    peak=e.peak + self.start)
-            for e in found
-        ]
+        }, {"speech": audio.speech}
+
+    def _absolute(self, event: Event) -> Event:
+        return replace(event, start=event.start + self.start, end=event.end + self.start,
+                       peak=event.peak + self.start)
+
+    def events(self, chat_messages) -> list[Event]:
+        """События во времени всей записи."""
+        if not len(self.loudness):
+            return []
+        signals, context = self.signals(chat_messages)
+        return [self._absolute(e) for e in find_events(signals, context=context)]
+
+    def marked(self, chat_messages, start: float, end: float) -> Event:
+        """Описание отрезка, отмеченного пользователем."""
+        signals, context = self.signals(chat_messages)
+        first, last = (int((moment - self.start) / HOP) for moment in (start, end))
+        return self._absolute(manual_event(signals, first, last - 1, context))
 
 
 def join_segments(ffmpeg: str, segments: list[Segment], target: Path) -> None:
@@ -183,6 +196,12 @@ class LiveSession:
         self._skipped: list[tuple[float, float]] = []  # не прошли по лимиту
         self._budget = ClipBudget()
         self._calibrator = Calibrator()
+        self._requests: deque[float] = deque()  # нажатия «Вырезать сейчас»
+        self._marked: list[float] = []          # они же во времени записи
+
+    def request_manual(self) -> None:
+        """Можно вызывать из другого потока."""
+        self._requests.append(time.monotonic())
 
     def run(self, stream, chat) -> LiveReport:
         """Работает до остановки пользователем или конца трансляции."""
@@ -234,6 +253,10 @@ class LiveSession:
                 if self.cancel.is_set() and not stopping:
                     break
             final = stopping or not running
+            while anchored and self._requests:
+                self._marked.append(self._requests.popleft() - chat.origin)
+            # Ручные клипы идут первыми: автоматические не должны их повторить.
+            self._make_manual(segments[:processed], analyzed, chat, database, final)
             self._make_clips(segments[:processed], analyzed, chat, database, final)
             self._cleanup(segments[:processed], analyzed)
             self.on_status(LiveStatus(
@@ -303,6 +326,23 @@ class LiveSession:
                 continue
             self._save(event, segments, analyzed, database)
 
+    def _make_manual(self, segments, analyzed: float, chat, database, final: bool) -> None:
+        segments = [s for s in segments if s.path.exists()]
+        if not segments:
+            return
+        waiting = []
+        for moment in self._marked:
+            if not final and analyzed < moment + MANUAL_TAIL:
+                waiting.append(moment)  # хвост момента ещё не записан
+                continue
+            end = min(moment + MANUAL_TAIL, analyzed)
+            start = max(end - self.settings.clip_max_seconds, segments[0].start)
+            if end - start < 1:
+                continue
+            event = self.history.marked(chat.messages(since=self.history.start), start, end)
+            self._render(event, start, end, segments, database, liked=True)
+        self._marked = waiting
+
     def _covered(self, event: Event) -> bool:
         return any(
             start - REPEAT_GAP <= event.peak <= end + REPEAT_GAP
@@ -321,8 +361,15 @@ class LiveSession:
         if earlier:  # убираем повтор, но не делаем клип короче минимума
             start = max(start, min(max(earlier), event.start, end - current.clip_min_seconds))
         start = max(start, segments[0].start)  # более ранняя запись уже удалена
-        needed = [s for s in segments if s.end > start and s.start < end]
-        if not needed:
+        self._render(event, start, end, segments, database)
+
+    def _render(self, event: Event, start: float, end: float, segments, database,
+                liked: bool | None = None) -> None:
+        current = self.settings
+        needed = [
+            s for s in segments if s.end > start - TRIM_MARGIN and s.start < end + TRIM_MARGIN
+        ]
+        if not any(s.end > start and s.start < end for s in needed):
             return
         self._handled.append((start, end))
         joined = needed[0].path.parent / "clip_source.ts"
@@ -352,6 +399,8 @@ class LiveSession:
                     self.ffmpeg, target, total, current.library_root
                 ),
             ))
+            if liked is not None:  # нажатие само по себе означает «интересно»
+                database.set_feedback(clip_id, liked)
         except MediaError as error:
             # Один неудачный клип не должен останавливать анализ эфира.
             log.error("Клип не создан: %s", error)

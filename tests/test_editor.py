@@ -90,6 +90,22 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(len(self.database.existing_clips()), 2)
         again.reject()
 
+    def test_trim_changes_length_and_is_remembered(self):
+        before = self.database.get_clip(self.clip_id)
+        editor = self.editor()
+        editor.start_shift.setValue(-3)
+        editor.end_shift.setValue(4)
+        editor.save(replace_original=True)
+        self.wait(lambda: editor._task is None)
+        after = self.database.get_clip(self.clip_id)
+        self.assertAlmostEqual(after["source_start"], before["source_start"] - 3, delta=0.05)
+        self.assertAlmostEqual(after["source_duration"], before["source_duration"] + 7, delta=0.05)
+        self.assertAlmostEqual(probe(FFPROBE, self.path).duration, after["source_duration"],
+                               delta=0.2)
+        self.assertEqual(editor.start_shift.value(), 0)
+        self.wait(lambda: not editor.preview.busy)
+        editor.reject()
+
     def test_missing_source_is_explained(self):
         from streamix.ui.editor import unavailable_reason
 

@@ -414,6 +414,12 @@ class Preview(QWidget):
         if run is self.player.cancel:
             self.message.setText(f"Без звука: {text}")
 
+    def set_range(self, part: tuple[float, float]) -> None:
+        """Другой отрезок того же файла."""
+        self.range = part
+        self.request_frame()
+        self._restart()
+
     def _time_changed(self, *_) -> None:
         if not self.playing:
             self.request_frame()

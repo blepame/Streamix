@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
     QHeaderView, QLineEdit, QProgressBar, QPushButton, QSlider, QTableWidget,
     QTableWidgetItem,
 )
@@ -27,6 +27,7 @@ from streamix.sources.chat import ChatReader
 from streamix.sources.twitch import open_stream
 from streamix.ui import workers
 from streamix.ui.feedback import Rating
+from streamix.ui import hotkey
 from streamix.ui.pages.common import Page, card, label
 
 log = logging.getLogger(__name__)
@@ -60,6 +61,8 @@ class AnalysisPage(Page):
         self.output: Path | None = None
         self._task = None
         self._live = False
+        self._session = None
+        self._hotkey = hotkey.GlobalHotkey(self.cut_now)
         self._cancel = threading.Event()
         self._progress = _Progress()
 
@@ -97,6 +100,14 @@ class AnalysisPage(Page):
             "Первые клипы появятся не раньше чем через минуту после запуска.", "muted"
         )
         live_layout.addWidget(self.live_info)
+        cut_row = QHBoxLayout()
+        self.cut_button = QPushButton("Вырезать сейчас")
+        self.cut_button.setEnabled(False)
+        self.cut_button.clicked.connect(self.cut_now)
+        cut_row.addWidget(self.cut_button)
+        self.cut_info = label("Во время эфира сохраняет последние секунды как клип.", "muted")
+        cut_row.addWidget(self.cut_info, 1)
+        live_layout.addLayout(cut_row)
         self.body.addWidget(live_card)
 
         auto_card, auto_layout = card()
@@ -177,6 +188,10 @@ class AnalysisPage(Page):
         self.open_button.setEnabled(not self.busy)
         self.live_button.setText("Идёт анализ…" if self._live else "Запустить анализ")
         self.live_changed.emit(self._live)
+        self.cut_button.setEnabled(self._live)
+        if not self._live:
+            self._hotkey.unregister()
+            self._session = None
         for widget in (self.streamer_edit, self.preset_box, self.url_edit, self.live_button):
             widget.setEnabled(not self.busy)
         self.export_button.setEnabled(not self.busy and self.info is not None)
@@ -330,10 +345,27 @@ class AnalysisPage(Page):
                 lambda status: self._progress.live.emit((channel, status)),
                 self._progress.clip.emit,
             )
+            self._session = session
             return session.run(stream, ChatReader(channel))
 
         self._live = True
+        self._session = None
         self._start(workers.Task(job), self._live_finished, self._live_failed)
+        if self._hotkey.register(int(self.window().winId())):
+            self.cut_info.setText(f"Горячая клавиша: {hotkey.TITLE} (работает и в браузере).")
+        else:
+            self.cut_info.setText(f"{hotkey.TITLE} занята другой программой, нажимайте кнопку.")
+
+    def cut_now(self) -> None:
+        if self._session is None:
+            self.cut_info.setText("Трансляция ещё подключается, нажмите чуть позже.")
+            return
+        self._session.request_manual()
+        # Пользователь может смотреть в браузер: подтверждаем звуком.
+        QApplication.beep()
+        self.cut_info.setText(
+            f"Отмечено. Клип появится в списке через несколько секунд. Клавиша: {hotkey.TITLE}."
+        )
 
     def _show_live(self, update) -> None:
         channel, status = update
@@ -473,4 +505,5 @@ class AnalysisPage(Page):
 
     def shutdown(self) -> None:
         """Прерывает кодирование перед закрытием окна."""
+        self._hotkey.unregister()
         self._cancel.set()

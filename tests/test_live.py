@@ -164,6 +164,31 @@ class LiveSessionTest(unittest.TestCase):
             probe(FFPROBE, saved[0].path).duration, clip.end - clip.start + 3, delta=0.6
         )
 
+    def test_manual_cut_saves_marked_moment_as_liked(self):
+        settings = Settings(library_root=str(self.folder / "library"))
+        saved = []
+        session = LiveSession(
+            FFMPEG, FFPROBE, "sky", settings, Preset(), self.folder / "db.sqlite",
+            threading.Event(), lambda _: None, saved.append,
+        )
+        chat = FakeChat()
+        # Нажатие на 70-й секунде записи; в тихом потоке сам алгоритм ничего бы не вырезал.
+        session._marked.append(70.0)
+        report = session.run(self.stream("0"), chat)
+        self.assertEqual(report.saved, 1, report.message)
+        clip = saved[0].clip
+        self.assertAlmostEqual(clip.end, 72.0, delta=0.1)
+        self.assertAlmostEqual(clip.end - clip.start, 30.0, delta=0.1)
+        self.assertIn("manual", clip.event.reasons)
+        database = Database(self.folder / "db.sqlite")
+        row = database.existing_clips()[0]
+        self.assertEqual(database.feedback(saved[0].clip_id), (True, ()))
+        database.close()
+        # Исходник с запасом по краям, чтобы клип можно было удлинить.
+        fragment = probe(FFPROBE, Path(row["source_path"]))
+        self.assertGreater(row["source_start"], 5)
+        self.assertGreater(fragment.duration - row["source_start"] - row["source_duration"], 3)
+
     def test_calm_stream_gives_no_clips(self):
         report, saved, _ = self.run_session(self.stream("0"), FakeChat())
         self.assertEqual((report.saved, saved), (0, []))
