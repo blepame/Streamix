@@ -1,0 +1,516 @@
+"""Предпросмотр пресета и баннера: стоп-кадр, воспроизведение и выделение камеры."""
+
+import logging
+import threading
+import time
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QImage, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QVBoxLayout, QWidget,
+)
+
+from streamix.clips import preview, smart
+from streamix.clips.presets import Preset
+from streamix.core.environment import find_tool
+from streamix.core.settings import SettingsManager
+from streamix.media.probe import MediaInfo, probe
+from streamix.media.runner import Cancelled
+from streamix.ui import workers
+from streamix.ui.audio_out import RATE, AudioError, AudioOutput, scale_volume
+from streamix.ui.compose import Placement, compose, image_from_rgb
+from streamix.ui.pages.common import label
+
+log = logging.getLogger(__name__)
+
+VIDEO_FILTER = "Видео (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.flv);;Все файлы (*)"
+SAMPLE_SECONDS = 10.0
+MAIN_WIDTH, BANNER_WIDTH = 960, 540  # половина от 1920×1080
+AUDIO_DEPTH = 4  # кусков звука в очереди; картинка задерживается на столько же кадров
+
+
+class RegionLabel(QLabel):
+    """Исходный кадр, на котором мышью выделяется прямоугольник."""
+
+    selected = Signal(float, float, float, float)  # левый край, верх, ширина, высота (доли)
+
+    def __init__(self):
+        super().__init__()
+        self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._band = QRubberBand(QRubberBand.Shape.Rectangle, self)
+        self._origin = None
+
+    def show_frame(self, image: QImage) -> None:
+        self.setPixmap(QPixmap.fromImage(image).scaledToWidth(
+            440, Qt.TransformationMode.SmoothTransformation
+        ))
+        self.setFixedSize(self.pixmap().size())
+
+    def mousePressEvent(self, event):
+        if not self.pixmap().isNull():
+            self._origin = event.position().toPoint()
+            self._band.setGeometry(QRect(self._origin, QSize()))
+            self._band.show()
+
+    def mouseMoveEvent(self, event):
+        if self._origin:
+            self._band.setGeometry(QRect(self._origin, event.position().toPoint()).normalized())
+
+    def mouseReleaseEvent(self, event):
+        if not self._origin:
+            return
+        self._origin = None
+        self._band.hide()
+        frame = QRect(0, 0, self.pixmap().width(), self.pixmap().height())
+        area = self._band.geometry().intersected(frame)
+        if area.width() >= 10 and area.height() >= 10:
+            self.selected.emit(
+                area.x() / frame.width(), area.y() / frame.height(),
+                area.width() / frame.width(), area.height() / frame.height(),
+            )
+
+
+class Screen(QWidget):
+    """Показывает кадр со сглаживанием и с учётом масштаба экрана Windows."""
+
+    def __init__(self):
+        super().__init__()
+        self.image: QImage | None = None
+        self.setFixedSize(304, 540)
+
+    def show_image(self, image: QImage) -> None:
+        self.image = image
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self.image is not None:
+            painter.drawImage(self.rect(), self.image)
+
+
+class Player(QObject):
+    """Проигрывает образец в своём потоке по кругу: клип, пауза с баннером, продолжение.
+
+    Когда есть звук, темп задаёт звуковое устройство, поэтому картинка с ним не расходится.
+    """
+
+    frame = Signal(object, object, object)  # метка запуска, кадр клипа, кадр баннера или None
+    failed = Signal(object, str)
+    warning = Signal(object, str)
+    finished = Signal(object)
+
+    def __init__(self, open_audio=AudioOutput):
+        super().__init__()
+        self.open_audio = open_audio
+        self.volume = 0.6         # громкость предпросмотра
+        self.banner_volume = 1.0  # настройка баннера, как в готовом клипе
+        self.loop = True
+        self.sample_seconds = SAMPLE_SECONDS
+        self.width = MAIN_WIDTH
+        self.cancel = None
+        self._thread = None
+
+    def start(self, ffmpeg: str, info: MediaInfo | None, begin: float,
+              banner: MediaInfo | None, moment: float) -> None:
+        self.stop()
+        self.cancel = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, args=(self.cancel, ffmpeg, info, begin, banner, moment), daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self.cancel:
+            self.cancel.set()
+            self._thread.join(timeout=10)
+        self.cancel = self._thread = None
+
+    def _run(self, cancel, ffmpeg, info, begin, banner, moment) -> None:
+        silence = bytes(RATE // preview.FPS * 4)
+        due = time.monotonic()
+        waiting: deque = deque()  # кадры ждут, пока дойдёт очередь их звука
+        sounds: list = []
+        try:
+            output = self.open_audio()
+        except AudioError as error:
+            output = None
+            self.warning.emit(cancel, str(error))
+
+        def track(media, start, length):
+            if output is None or media is None or not media.has_audio:
+                return iter(())
+            chunks = preview.audio_chunks(ffmpeg, media, start, length, RATE, cancel)
+            sounds.append(chunks)
+            return chunks
+
+        def show(main, advert, sound: bytes, volume: float) -> None:
+            nonlocal due, output
+            if output is not None:
+                try:
+                    output.write(scale_volume(sound, volume), cancel, AUDIO_DEPTH)
+                except AudioError as error:
+                    output.close()
+                    output = None
+                    self.warning.emit(cancel, str(error))
+                else:
+                    waiting.append((main, advert))
+                    if len(waiting) > AUDIO_DEPTH:
+                        self.frame.emit(cancel, *waiting.popleft())
+                    if cancel.is_set():
+                        raise Cancelled()
+                    return
+            self.frame.emit(cancel, main, advert)
+            due = max(due + 1 / preview.FPS, time.monotonic() - 0.2)
+            if cancel.wait(max(due - time.monotonic(), 0)):
+                raise Cancelled()
+
+        def play_banner(still) -> None:
+            if banner:
+                audio = track(banner, 0, banner.duration)
+                for advert in preview.frames(ffmpeg, banner, 0, banner.duration,
+                                             BANNER_WIDTH, cancel):
+                    show(still, advert, next(audio, silence), self.volume * self.banner_volume)
+
+        try:
+            while not cancel.is_set():
+                if info is None:  # видео не выбрано: показываем только баннер
+                    if not banner:
+                        return
+                    play_banner(None)
+                    continue
+                length = min(self.sample_seconds, info.duration - begin)
+                cut = max(round(length * moment * preview.FPS), 1)
+                audio = track(info, begin, length)
+                shown = 0
+                for main in preview.frames(ffmpeg, info, begin, length, self.width, cancel):
+                    show(main, None, next(audio, silence), self.volume)
+                    shown += 1
+                    if shown == cut:
+                        play_banner(main)
+                if not shown:
+                    raise RuntimeError("В этом месте нет кадров, передвиньте ползунок времени.")
+                for chunks in sounds:
+                    chunks.close()
+                sounds.clear()
+                if not self.loop:
+                    while waiting and not cancel.wait(1 / preview.FPS):
+                        self.frame.emit(cancel, *waiting.popleft())
+                    self.finished.emit(cancel)
+                    break
+        except Cancelled:
+            pass
+        except Exception as error:
+            log.warning("Предпросмотр: %s", error)
+            self.failed.emit(cancel, str(error))
+        finally:
+            for chunks in sounds:
+                chunks.close()
+            if output is not None:
+                output.close()
+
+
+class Preview(QWidget):
+    source_changed = Signal(object)  # новый стоп-кадр исходного видео (QImage)
+
+    def __init__(self, settings: SettingsManager):
+        super().__init__()
+        self.settings = settings
+        self.preset = Preset()
+        self.info: MediaInfo | None = None
+        self.source: QImage | None = None
+        self.banner_info: MediaInfo | None = None
+        self.banner_image: QImage | None = None
+        self.placement = Placement(0.9, 0.4, 0.5, 0.5)
+        self.moment = 0.5
+        self.canvas: QImage | None = None
+        self._smart_x = 0.5
+        self._task = None
+        self._again = False
+        # Путь в том виде, в каком его передали: Path меняет косые черты.
+        self._banner_path = ""
+        self._loading: set = set()  # фоновые чтения файлов
+        self._wanted_video = None
+        self.range = None  # (начало, длительность) или весь файл
+        self._playing_banner: QImage | None = None
+        self._playing_frame: QImage | None = None
+
+        self.player = Player()
+        self.player.frame.connect(self._on_frame)
+        self.player.failed.connect(self._on_player_error)
+        self.player.warning.connect(self._on_player_warning)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.choose_button = QPushButton("Видео для предпросмотра…")
+        self.choose_button.clicked.connect(self.choose)
+        layout.addWidget(self.choose_button)
+        row = QHBoxLayout()
+        self.play_button = QPushButton("▶ Играть")
+        self.play_button.clicked.connect(self.toggle)
+        row.addWidget(self.play_button)
+        self.time = QSlider(Qt.Orientation.Horizontal)
+        self.time.setRange(0, 1000)
+        self.time.setValue(300)
+        self.time.valueChanged.connect(self._time_changed)
+        self.time.sliderReleased.connect(self._restart)
+        row.addWidget(self.time, 1)
+        layout.addLayout(row)
+        self.screen = Screen()
+        layout.addWidget(self.screen)
+        sound = QHBoxLayout()
+        sound.addWidget(label("Громкость предпросмотра"))
+        self.volume = QSlider(Qt.Orientation.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setValue(settings.current.preview_volume)
+        self.volume.setToolTip("Влияет только на предпросмотр, не на готовые клипы")
+        self.volume.valueChanged.connect(self._volume_changed)
+        self.volume.sliderReleased.connect(self.save_volume)
+        sound.addWidget(self.volume, 1)
+        layout.addLayout(sound)
+        self.player.volume = self.volume.value() / 100
+        self.message = label("Выберите видео, чтобы увидеть результат.", "muted")
+        self.message.setFixedWidth(304)
+        layout.addWidget(self.message)
+        layout.addStretch()
+        self.redraw()
+
+    # --- что показывать
+
+    @property
+    def playing(self) -> bool:
+        return self.player.cancel is not None
+
+    @property
+    def busy(self) -> bool:
+        return self._task is not None or bool(self._loading)
+
+    @property
+    def position(self) -> float:
+        if not self.info:
+            return 0.0
+        start, length = self.range or (0.0, self.info.duration)
+        return min(start + length * self.time.value() / 1001, max(self.info.duration - 0.1, 0))
+
+    def set_preset(self, preset: Preset) -> None:
+        became_smart = preset.mode == "smart" and self.preset.mode != "smart"
+        self.preset = preset
+        if became_smart:
+            self.request_frame()
+        self.redraw()
+
+    def set_banner(self, path: str, placement: Placement, moment: float) -> None:
+        self.placement = placement
+        moved = moment != self.moment
+        self.moment = moment
+        if path != self._banner_path:
+            self._banner_path = path
+            self._load_banner(path)
+            self._restart()
+        elif moved:
+            self._restart()
+        self.redraw()
+
+    def _in_background(self, job, done, failed) -> None:
+        """Запуск FFmpeg занимает доли секунды и не должен останавливать окно."""
+        task = workers.Task(job)
+        self._loading.add(task)
+
+        def finish(handler, value):
+            self._loading.discard(task)
+            handler(value)
+
+        task.signals.done.connect(lambda value: finish(done, value))
+        task.signals.failed.connect(lambda text: finish(failed, text))
+        workers.start(task)
+
+    def _load_banner(self, path: str) -> None:
+        self.banner_info = self.banner_image = None
+        if not path:
+            return
+        directory = self.settings.current.ffmpeg_dir
+        ffmpeg, ffprobe = find_tool("ffmpeg", directory), find_tool("ffprobe", directory)
+        if not ffmpeg or not ffprobe:
+            self._banner_path = ""
+            self.message.setText("FFmpeg не найден. Укажите его папку в настройках.")
+            return
+
+        def job():
+            info = probe(ffprobe, Path(path))
+            return info, preview.grab_frame(ffmpeg, info, info.duration / 2, BANNER_WIDTH)
+
+        def done(result):
+            if path != self._banner_path:  # пока читали, выбрали другой файл
+                return
+            self.banner_info = result[0]
+            self.banner_image = image_from_rgb(*result[1])
+            self.message.setText(
+                f"Баннер: {self.banner_info.path.name}, {self.banner_info.duration:.1f} с"
+            )
+            self._restart()
+            self.redraw()
+
+        def failed(text):
+            if path == self._banner_path:
+                self._banner_path = ""  # при следующем открытии попробуем снова
+                self.message.setText(f"Баннер не открывается: {text}")
+
+        self.message.setText("Открываю баннер…")
+        self._in_background(job, done, failed)
+
+    def redraw(self) -> None:
+        preset = self.preset
+        if preset.mode == "smart":
+            preset = replace(preset, mode="crop", x=self._smart_x)
+        if self.playing and self._playing_frame is not False:
+            source = self._playing_frame or self.source
+            banner = self._playing_banner
+        else:
+            source, banner = self.source, self.banner_image
+        self.canvas = compose(source, preset, banner, self.placement)
+        self.screen.show_image(self.canvas)
+
+    # --- исходное видео
+
+    def choose(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Видео для предпросмотра", "", VIDEO_FILTER)
+        if path:
+            self.load(Path(path))
+
+    def load(self, path: Path, part: tuple[float, float] | None = None) -> None:
+        ffprobe = find_tool("ffprobe", self.settings.current.ffmpeg_dir)
+        if not ffprobe:
+            self.message.setText("FFprobe не найден. Укажите папку FFmpeg в настройках.")
+            return
+        self.stop()
+        self._wanted_video = path
+        self.range = part
+        if part:
+            self.time.setValue(0)
+
+        def done(info):
+            if path == self._wanted_video:
+                self.info = info
+                self.message.setText(info.path.name)
+                self.request_frame()
+
+        self.message.setText("Открываю видео…")
+        self._in_background(lambda: probe(ffprobe, path), done, self.message.setText)
+
+    def _volume_changed(self, value: int) -> None:
+        self.player.volume = value / 100  # действует сразу, без перезапуска
+
+    def save_volume(self) -> None:
+        if self.volume.value() != self.settings.current.preview_volume:
+            try:
+                self.settings.update(preview_volume=self.volume.value())
+            except OSError:
+                log.exception("Не удалось запомнить громкость предпросмотра")
+
+    def _on_player_warning(self, run, text: str) -> None:
+        if run is self.player.cancel:
+            self.message.setText(f"Без звука: {text}")
+
+    def _time_changed(self, *_) -> None:
+        if not self.playing:
+            self.request_frame()
+
+    def request_frame(self) -> None:
+        """Пока читается один кадр, запоминается только последний запрос."""
+        if not self.info:
+            return
+        if self._task:
+            self._again = True
+            return
+        ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
+        if not ffmpeg:
+            self.message.setText("FFmpeg не найден. Укажите его папку в настройках.")
+            return
+        info, moment, preset = self.info, self.position, self.preset
+
+        def job():
+            data = preview.grab_frame(ffmpeg, info, moment, MAIN_WIDTH)
+            position = 0.5
+            if preset.mode == "smart":
+                length = min(6.0, max(info.duration - moment, 1.0))
+                position = smart.resolve(
+                    preset, ffmpeg, info, moment, length, threading.Event()
+                ).x
+            return data, position
+
+        self._task = workers.Task(job)
+        self._task.signals.done.connect(self._frame_ready)
+        self._task.signals.failed.connect(self._frame_failed)
+        workers.start(self._task)
+
+    def _frame_ready(self, result) -> None:
+        data, self._smart_x = result
+        self.source = image_from_rgb(*data)
+        self.source_changed.emit(self.source)
+        self.redraw()
+        self._next()
+
+    def _frame_failed(self, text: str) -> None:
+        self.message.setText(text)
+        self._next()
+
+    def _next(self) -> None:
+        self._task = None
+        if self._again:
+            self._again = False
+            self.request_frame()
+
+    # --- воспроизведение
+
+    def toggle(self) -> None:
+        if self.playing:
+            self.stop()
+        else:
+            self.play()
+
+    def play(self) -> None:
+        ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
+        if not ffmpeg or not (self.info or self.banner_info):
+            self.message.setText("Сначала выберите видео для предпросмотра.")
+            return
+        self._playing_frame, self._playing_banner = None, None
+        begin = min(self.position, max(self.info.duration - 1, 0)) if self.info else 0.0
+        self.player.sample_seconds = SAMPLE_SECONDS
+        if self.info and self.range:  # играем остаток клипа
+            start, length = self.range
+            begin = self.position
+            if start + length - begin < 1:
+                begin = start
+            self.player.sample_seconds = start + length - begin
+        self.player.start(ffmpeg, self.info, begin, self.banner_info, self.moment)
+        self.play_button.setText("■ Стоп")
+
+    def _restart(self) -> None:
+        if self.playing:
+            self.play()
+
+    def stop(self) -> None:
+        was_playing = self.playing
+        self.player.stop()
+        self.play_button.setText("▶ Играть")
+        if was_playing:
+            self.redraw()
+
+    def _on_frame(self, run, main, advert) -> None:
+        if run is not self.player.cancel:  # кадр от уже остановленного запуска
+            return
+        self._playing_frame = image_from_rgb(*main) if main else None
+        self._playing_banner = image_from_rgb(*advert) if advert else None
+        self.redraw()
+
+    def _on_player_error(self, run, text: str) -> None:
+        if run is self.player.cancel:
+            self.stop()
+            self.message.setText(text)
+
+    def hideEvent(self, event) -> None:
+        self.stop()
+        super().hideEvent(event)

@@ -1,0 +1,135 @@
+"""Вырезание фрагмента и сохранение вертикального MP4."""
+
+import logging
+import os
+import subprocess
+import threading
+from collections.abc import Callable
+from pathlib import Path
+
+from streamix.clips import smart
+from streamix.clips.banner import Banner, banner_graph
+from streamix.clips.composer import filter_graph
+from streamix.clips.presets import Preset
+from streamix.core.environment import NO_WINDOW, nvenc_works
+from streamix.media.probe import MediaError, MediaInfo, probe
+from streamix.media.runner import run_ffmpeg
+
+log = logging.getLogger(__name__)
+
+VIDEO_ARGS = {
+    "nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21",
+              "-b:v", "0", "-maxrate", "16M", "-bufsize", "32M"],
+    "software": ["-c:v", "libx264", "-preset", "medium", "-crf", "19"],
+}
+THUMBNAIL_DIR = ".thumbnails"
+
+
+def build_command(
+    ffmpeg: str, info: MediaInfo, start: float, duration: float,
+    output: Path, preset: Preset, encoder: str, banner: Banner | None = None,
+) -> tuple[list[str], float]:
+    """Команда и длительность результата."""
+    fps = min(info.fps, 60.0) if info.fps >= 1 else 30.0
+    # -ss перед -i: быстрый переход, при перекодировании точность сохраняется.
+    command = [ffmpeg, "-y", "-ss", f"{start:.3f}"]
+    if banner:  # с запасом, чтобы не декодировать файл до конца; точно обрезает граф
+        command += ["-t", f"{duration + 1:.3f}"]
+    command += ["-i", str(info.path)]
+    total = duration
+    if banner:
+        command += ["-i", str(banner.info.path)]
+        extension, total = banner_graph(banner, duration, fps, info.has_audio)
+        graph = filter_graph(preset, output="[base]") + ";" + extension
+        command += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
+    else:
+        command += ["-t", f"{duration:.3f}", "-filter_complex", filter_graph(preset),
+                    "-map", "[v]"]
+        if info.has_audio:
+            command += ["-map", "0:a:0"]
+        if info.fps > 60:
+            command += ["-r", "60"]
+    if banner or info.has_audio:
+        command += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    command += VIDEO_ARGS[encoder]
+    return command + ["-movflags", "+faststart", "-f", "mp4", str(output)], total
+
+
+def free_name(folder: Path, stem: str) -> Path:
+    """Следующее свободное имя вида stem_001.mp4."""
+    number = 1
+    while (path := folder / f"{stem}_{number:03}.mp4").exists():
+        number += 1
+    return path
+
+
+def make_thumbnail(ffmpeg: str, video: Path, duration: float, library_root: str) -> str | None:
+    """Кадр из клипа для списка. Неудача не мешает сохранить клип."""
+    target = Path(library_root) / THUMBNAIL_DIR / f"{video.stem}.jpg"
+    # Видеодорожка бывает короче звуковой: тогда берём первый кадр.
+    for moment in (duration * 0.4, 0.0):
+        command = [ffmpeg, "-y", "-v", "error", "-ss", f"{moment:.3f}", "-i", str(video),
+                   "-frames:v", "1", "-vf", "scale=108:192", str(target)]
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.unlink(missing_ok=True)
+            subprocess.run(command, capture_output=True, timeout=60, check=True,
+                           creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError) as error:
+            log.warning("Миниатюра (%.1f с) не создана: %s", moment, error)
+            continue
+        if target.exists():
+            return str(target)
+    return None
+
+
+def export_clip(
+    ffmpeg: str, ffprobe: str, info: MediaInfo, start: float, duration: float,
+    output: Path, preset: Preset, encoder_setting: str = "auto",
+    cancel: threading.Event | None = None,
+    on_progress: Callable[[float], None] | None = None,
+    banner: Banner | None = None,
+) -> str:
+    """Создаёт клип и возвращает использованный кодировщик: nvenc или software.
+
+    Результат пишется во временный файл и получает своё имя только после проверки,
+    поэтому недописанных MP4 в папке не остаётся.
+    """
+    cancel = cancel or threading.Event()
+    if start < 0 or start >= info.duration:
+        raise MediaError("Начало клипа находится за пределами видео.")
+    duration = min(duration, info.duration - start)
+    if duration < 0.5:
+        raise MediaError("Фрагмент слишком короткий.")
+    if output.exists():
+        raise MediaError(f"Файл уже существует: {output}")
+
+    if encoder_setting == "software":
+        encoders = ["software"]
+    elif encoder_setting == "nvenc":
+        if not nvenc_works(ffmpeg):
+            raise MediaError("NVENC недоступен. Выберите в настройках «Авто» или «Программное».")
+        encoders = ["nvenc"]
+    else:
+        encoders = ["nvenc", "software"] if nvenc_works(ffmpeg) else ["software"]
+
+    preset = smart.resolve(preset, ffmpeg, info, start, duration, cancel)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(output.stem + ".part.mp4")
+    try:
+        for encoder in encoders:
+            command, total = build_command(
+                ffmpeg, info, start, duration, partial, preset, encoder, banner
+            )
+            try:
+                run_ffmpeg(command, total, cancel, on_progress)
+                break
+            except MediaError:
+                if encoder == encoders[-1]:
+                    raise
+                log.warning("NVENC не справился, переключаюсь на программное кодирование")
+        probe(ffprobe, partial)  # неполный или повреждённый файл вызовет ошибку
+        os.rename(partial, output)  # на Windows не перезаписывает существующий файл
+        return encoder
+    finally:
+        partial.unlink(missing_ok=True)

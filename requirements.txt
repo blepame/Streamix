@@ -1,0 +1,4 @@
+PySide6-Essentials>=6.8,<7
+numpy>=2,<3
+ai-edge-litert==2.4.1
+streamlink>=8,<9

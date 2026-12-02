@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+models/
+.claude/
+*.log
+*.db
+*.db-*
+*.mp4
+*.ts

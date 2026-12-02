@@ -1,0 +1,96 @@
+import importlib.util
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from streamix import library
+from streamix.core.database import Database, NewClip
+from streamix.core.environment import find_tool
+from streamix.core.settings import SettingsManager
+from streamix.live import remove_stale_buffers
+
+FFMPEG = find_tool("ffmpeg")
+HAS_QT = importlib.util.find_spec("PySide6") is not None
+
+
+class LibraryTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.database = Database(self.folder / "db.sqlite")
+        self.addCleanup(self.database.close)
+
+    def add(self, name, streamer="Sky", day="2026-12-01", score=80):
+        path = self.folder / f"{name}.mp4"
+        path.write_bytes(b"12345")
+        return self.database.add_clip(NewClip(
+            streamer=streamer, title=name, file_path=str(path), stream_date=day,
+            duration=20, size_bytes=5, score=score, event_start=1, event_end=2,
+        )), path
+
+    def test_folders_filters_sort_and_statistics(self):
+        first, _ = self.add("a", score=30)
+        self.add("b", day="2026-12-02", score=90)
+        self.add("c", streamer="Other", score=50)
+        self.database.set_feedback(first, False)
+        clips = self.database.existing_clips()
+        self.assertEqual(library.folders(clips), {
+            "Other": {"2026-12-01": 1}, "Sky": {"2026-12-02": 1, "2026-12-01": 1},
+        })
+        titles = lambda **options: [c["title"] for c in library.select(clips, **options)]
+        self.assertEqual(titles(sort="best"), ["b", "c", "a"])
+        self.assertEqual(titles(streamer="Sky", day="2026-12-01"), ["a"])
+        self.assertEqual(titles(category="high"), ["b"])
+        self.assertEqual(titles(text="OTH"), ["c"])
+        numbers = library.statistics(library.select(clips, streamer="Sky"))
+        self.assertEqual(
+            (numbers.count, numbers.days, numbers.high, numbers.disliked, numbers.size_bytes),
+            (2, 2, 1, 1, 10),
+        )
+
+    def test_rename(self):
+        clip_id, path = self.add("a")
+        _, other = self.add("b")
+        for bad in ("", "..", "x/y", "b"):
+            with self.assertRaises(ValueError, msg=bad):
+                library.rename(self.database, clip_id, path, bad)
+        self.assertTrue(path.exists() and other.exists())
+        target = library.rename(self.database, clip_id, path, "Новое имя")
+        self.assertTrue(target.exists())
+        self.assertIn("Новое имя", [c["title"] for c in self.database.existing_clips()])
+
+    def test_only_old_buffers_are_removed(self):
+        for name in ("old", "fresh"):
+            (self.folder / "buffers" / name).mkdir(parents=True)
+        past = time.time() - 7200
+        os.utime(self.folder / "buffers" / "old", (past, past))
+        remove_stale_buffers(self.folder / "buffers")
+        self.assertEqual([p.name for p in (self.folder / "buffers").iterdir()], ["fresh"])
+
+    @unittest.skipUnless(HAS_QT and FFMPEG, "нужны PySide6 и FFmpeg")
+    def test_viewer_plays_to_the_end(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from streamix.ui.viewer import ClipViewer
+
+        app = QApplication.instance() or QApplication([])
+        path = self.folder / "clip.mp4"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=1080x1920:rate=30", "-f", "lavfi", "-i", "sine", "-t", "2",
+                        "-pix_fmt", "yuv420p", str(path)], check=True)
+        settings = SettingsManager(self.folder / "settings.json")
+        settings.update(preview_volume=0)
+        viewer = ClipViewer(settings, path)
+        started = time.time()
+        while viewer.player.cancel is not None:
+            self.assertLess(time.time() - started, 30)
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(viewer.position.value(), 20)
+        self.assertIsNotNone(viewer.screen_view.image)
+        viewer.done(0)

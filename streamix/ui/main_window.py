@@ -1,0 +1,111 @@
+"""Главное окно и навигация между разделами."""
+
+import logging
+
+from PySide6.QtCore import QByteArray, QSize, QThreadPool
+from PySide6.QtWidgets import (
+    QHBoxLayout, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QWidget,
+)
+
+from streamix.clips.presets import PresetManager
+from streamix.core.constants import APP_NAME
+from streamix.core.database import Database
+from streamix.core.settings import SettingsManager
+from streamix.ui.animations import NavIndicator, switch_page
+from streamix.ui.pages.analysis import AnalysisPage
+from streamix.ui.pages.presets import PresetsPage
+from streamix.ui.pages.dashboard import DashboardPage
+from streamix.ui.pages.library import LibraryPage
+from streamix.ui.pages.settings import SettingsPage
+
+log = logging.getLogger(__name__)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: SettingsManager, database: Database):
+        super().__init__()
+        self.settings = settings
+        self.setWindowTitle(APP_NAME)
+        self.resize(1180, 760)
+        self.setMinimumSize(920, 620)
+
+        self.dashboard = DashboardPage(settings, database)
+        self.settings_page = SettingsPage(
+            settings, database,
+            lambda: self.analysis.busy or self.library_page.busy,
+        )
+        presets = PresetManager(settings.path.with_name("presets.json"))
+        self.analysis = AnalysisPage(settings, database, presets)
+        self.presets_page = PresetsPage(settings, presets)
+        self.library_page = LibraryPage(database, settings, presets)
+        pages = (
+            ("Dashboard", self.dashboard),
+            ("Stream Analysis", self.analysis),
+            ("Lists", self.library_page),
+            ("Presets", self.presets_page),
+            ("Settings", self.settings_page),
+        )
+
+        central = QWidget()
+        layout = QHBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.navigation = QListWidget()
+        self.navigation.setObjectName("nav")
+        self.navigation.setFixedWidth(200)
+        self.stack = QStackedWidget()
+        for title, page in pages:
+            self.navigation.addItem(title)
+            # Без явной высоты пункты могли наехать друг на друга при запуске.
+            self.navigation.item(self.navigation.count() - 1).setSizeHint(QSize(0, 40))
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidget(page)
+            self.stack.addWidget(scroll)
+        layout.addWidget(self.navigation)
+        layout.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
+
+        self.nav_indicator = NavIndicator(self.navigation)
+        self.navigation.currentRowChanged.connect(self._show_page)
+        self.dashboard.open_settings.connect(
+            lambda: self.navigation.setCurrentRow(self._index(self.settings_page))
+        )
+        self.dashboard.choose_video.connect(self._choose_video)
+        self.dashboard.start_live.connect(self._start_live)
+        self.analysis.live_changed.connect(self.dashboard.set_live)
+        self.navigation.setCurrentRow(0)
+
+        if settings.current.window_geometry:
+            geometry = QByteArray.fromBase64(settings.current.window_geometry.encode("ascii", "ignore"))
+            self.restoreGeometry(geometry)
+
+    def _index(self, page) -> int:
+        return next(i for i in range(self.stack.count()) if self.stack.widget(i).widget() is page)
+
+    def _show_page(self, index: int) -> None:
+        switch_page(self.stack, index)
+        self.stack.currentWidget().widget().refresh()
+
+    def _choose_video(self) -> None:
+        self.navigation.setCurrentRow(self._index(self.analysis))
+        self.analysis.choose_file()
+
+    def _start_live(self, url: str) -> None:
+        self.navigation.setCurrentRow(self._index(self.analysis))
+        if not self.analysis.busy:
+            self.analysis.url_edit.setText(url)
+        self.analysis.start_live()
+
+    def closeEvent(self, event) -> None:
+        # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
+        self.analysis.shutdown()
+        self.presets_page.shutdown()
+        QThreadPool.globalInstance().waitForDone(60000)
+        geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        try:
+            self.settings.update(window_geometry=geometry)
+        except OSError:
+            log.exception("Не удалось сохранить положение окна")
+        super().closeEvent(event)

@@ -1,0 +1,381 @@
+"""Анализ прямой трансляции: сегменты → признаки → события → клипы."""
+
+import json
+import logging
+import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+
+from streamix.analysis import HOP
+from streamix.analysis.audio import extract_audio, signals_from_features
+from streamix.analysis.chat import chat_signals
+from streamix.analysis.sounds import SoundClassifier, SoundModelError
+from streamix.analysis.video import extract_motion, signals_from_motion
+from streamix.clips.presets import Preset
+from streamix.clips.exporter import export_clip, free_name, make_thumbnail
+from streamix.clips.naming import clip_folder, safe_name
+from streamix.core.database import Database, NewClip
+from streamix.core.environment import NO_WINDOW, free_space_bytes
+from streamix.core.settings import Settings
+from streamix.detection.calibration import Calibrator
+from streamix.detection.events import (
+    CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events,
+)
+from streamix.media.probe import MediaError, probe
+from streamix.pipeline import SavedClip, optional_banner
+from streamix.sources.recorder import Recorder, Segment
+
+log = logging.getLogger(__name__)
+
+HISTORY_SECONDS = 600   # по этому окну считается «обычный уровень»
+KEEP_SECONDS = 180      # столько записи хранится на диске
+WARMUP_SECONDS = 60     # раньше сравнивать не с чем
+SETTLE_SECONDS = 8      # чат запаздывает: даём ему дойти, прежде чем оценивать
+MIN_FREE_BYTES = 2 * 1024 ** 3
+BUFFER_DIR = ".streamix_buffer"
+SOURCES_DIR = ".sources"
+BURST_CLIPS = 3         # столько клипов можно сохранить подряд
+REPEAT_GAP = 5          # пик ближе к прошлому клипу — тот же момент
+
+
+@dataclass(frozen=True)
+class LiveStatus:
+    recorded: float
+    analyzed: float
+    events: int
+    clips: int
+    audio: str
+    video: str
+    chat: str
+
+
+@dataclass
+class LiveReport:
+    events: int = 0
+    saved: int = 0
+    stopped_by_user: bool = False
+    message: str = ""
+
+
+class ClipBudget:
+    """Не больше CLIPS_PER_HOUR в среднем: запас восполняется по мере эфира."""
+
+    def __init__(self):
+        self.available = float(BURST_CLIPS)
+        self._time = 0.0
+
+    def take(self, now: float) -> bool:
+        gained = max(now - self._time, 0.0) * CLIPS_PER_HOUR / 3600
+        self.available = min(self.available + gained, BURST_CLIPS)
+        self._time = max(now, self._time)
+        if self.available < 1:
+            return False
+        self.available -= 1
+        return True
+
+
+class History:
+    """Признаки последних минут на общей сетке; start — время первого отсчёта."""
+
+    def __init__(self):
+        self.first = 0
+        self.loudness = np.zeros(0)
+        self.voice = np.zeros(0)
+        self.motion = np.zeros(0)
+        self.sounds: list[dict[str, float]] = []
+
+    @property
+    def start(self) -> float:
+        return self.first * HOP
+
+    def append(self, segment: Segment, loudness, voice, sounds, motion) -> None:
+        count = int(round(segment.end / HOP)) - self.first - len(self.loudness)
+        if count <= 0:
+            return
+
+        def fit(values, empty):
+            values = list(values)[:count]
+            return values + [values[-1] if values else empty] * (count - len(values))
+
+        self.loudness = np.concatenate((self.loudness, fit(loudness, -100.0)))
+        self.voice = np.concatenate((self.voice, fit(voice, 0.0)))
+        self.motion = np.concatenate((self.motion, fit(motion, 0.0)))
+        if sounds:
+            self.sounds += fit(sounds, {"laugh": 0.0, "shout": 0.0, "speech": 0.0})
+        extra = len(self.loudness) - int(HISTORY_SECONDS / HOP)
+        if extra > 0:
+            self.first += extra
+            self.loudness, self.voice = self.loudness[extra:], self.voice[extra:]
+            self.motion, self.sounds = self.motion[extra:], self.sounds[extra:]
+
+    def events(self, chat_messages) -> list[Event]:
+        """События во времени всей записи."""
+        if not len(self.loudness):
+            return []
+        audio = signals_from_features(self.loudness, self.voice, self.sounds)
+        chat = chat_signals(
+            [replace(m, time=m.time - self.start) for m in chat_messages],
+            len(self.loudness) * HOP,
+        )
+        found = find_events({
+            "laugh": audio.laugh, "shout": audio.shout, "voice": audio.excitement,
+            "surprise": audio.surprise, "video": signals_from_motion(self.motion).change,
+            **chat,
+        }, context={"speech": audio.speech})
+        return [
+            replace(e, start=e.start + self.start, end=e.end + self.start,
+                    peak=e.peak + self.start)
+            for e in found
+        ]
+
+
+def join_segments(ffmpeg: str, segments: list[Segment], target: Path) -> None:
+    listing = target.with_suffix(".txt")
+    listing.write_text(
+        "".join(f"file '{s.path.name}'\n" for s in segments), encoding="utf-8"
+    )
+    result = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
+         "-c", "copy", str(target)],
+        capture_output=True, timeout=120, creationflags=NO_WINDOW,
+    )
+    listing.unlink(missing_ok=True)
+    if result.returncode:
+        log.error("Склейка: %s", result.stderr.decode("utf-8", "replace"))
+        raise MediaError("Не удалось собрать фрагмент из записи.")
+
+
+def remove_stale_buffers(root: Path, age_seconds: float = 3600) -> None:
+    """Удаляет папки записи, оставшиеся после аварийного закрытия."""
+    try:
+        for folder in root.iterdir():
+            newest = max((p.stat().st_mtime for p in (folder, *folder.iterdir())), default=0)
+            if time.time() - newest > age_seconds:
+                shutil.rmtree(folder, ignore_errors=True)
+    except OSError as error:
+        log.warning("Старые буферы не удалены: %s", error)
+
+
+class LiveSession:
+    def __init__(
+        self, ffmpeg: str, ffprobe: str, channel: str, settings: Settings, preset: Preset,
+        database_path: Path, cancel: threading.Event,
+        on_status: Callable[[LiveStatus], None], on_clip: Callable[[SavedClip], None],
+    ):
+        self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
+        self.channel = safe_name(channel)
+        self.settings, self.preset = settings, preset
+        self._banner = None
+        self.database_path = database_path
+        self.cancel = cancel
+        self.on_status, self.on_clip = on_status, on_clip
+        self.history = History()
+        self.report = LiveReport()
+        self._handled: list[tuple[float, float]] = []  # отрезки, уже ставшие клипами
+        self._seen: list[tuple[float, float]] = []     # уже посчитанные события
+        self._skipped: list[tuple[float, float]] = []  # не прошли по лимиту
+        self._budget = ClipBudget()
+        self._calibrator = Calibrator()
+
+    def run(self, stream, chat) -> LiveReport:
+        """Работает до остановки пользователем или конца трансляции."""
+        buffer = Path(self.settings.library_root) / BUFFER_DIR / f"{self.channel}_{time.time_ns()}"
+        buffer.mkdir(parents=True)
+        remove_stale_buffers(buffer.parent)
+        recorder = database = None
+        try:
+            try:
+                classifier = SoundClassifier()
+            except SoundModelError as error:
+                log.warning("%s", error)
+                classifier = None
+                self.report.message = f"Смех и крик не распознавались. {error}"
+            self._banner, warning = optional_banner(self.settings, self.ffprobe)
+            self.report.message = f"{self.report.message} {warning}".strip()
+            database = Database(self.database_path)
+            self._calibrator = Calibrator(database.answers())
+            recorder = Recorder(self.ffmpeg, stream, buffer)
+            chat.start()
+            self._loop(recorder, chat, classifier, database)
+        finally:
+            if recorder:
+                recorder.stop()
+            else:
+                stream.close()
+            chat.stop()
+            if database:
+                database.close()
+            shutil.rmtree(buffer, ignore_errors=True)
+        return self.report
+
+    def _loop(self, recorder, chat, classifier, database) -> None:
+        processed = 0
+        analyzed = 0.0
+        anchored = False
+        while True:
+            stopping = self.cancel.is_set()
+            running = recorder.running
+            segments = recorder.segments()
+            if segments and not anchored:
+                # Первый сегмент только что записан: сопоставляем время чата и видео.
+                chat.origin = time.monotonic() - segments[-1].end
+                anchored = True
+            for segment in segments[processed:]:
+                self._analyze(segment, classifier)
+                processed += 1
+                analyzed = segment.end
+                if self.cancel.is_set() and not stopping:
+                    break
+            final = stopping or not running
+            self._make_clips(segments[:processed], analyzed, chat, database, final)
+            self._cleanup(segments[:processed], analyzed)
+            self.on_status(LiveStatus(
+                recorded=segments[-1].end if segments else 0.0,
+                analyzed=analyzed,
+                events=self.report.events,
+                clips=self.report.saved,
+                audio="анализируется" if analyzed else "ожидание данных",
+                video="анализируется" if analyzed else "ожидание данных",
+                chat=f"подключён, сообщений: {chat.total}" if chat.connected else "подключение…",
+            ))
+            if final:
+                self.report.stopped_by_user = stopping
+                if not stopping:
+                    self.report.message = (
+                        recorder.failure or "Трансляция завершилась или поток прервался."
+                    ) + (f" {self.report.message}" if self.report.message else "")
+                return
+            free = free_space_bytes(self.settings.library_root)
+            if free is not None and free < MIN_FREE_BYTES:
+                raise MediaError("На диске осталось меньше 2 ГБ, анализ остановлен.")
+            self.cancel.wait(1.0)
+
+    def _analyze(self, segment: Segment, classifier) -> None:
+        idle = threading.Event()  # начатый сегмент дочитывается и после остановки
+        info = probe(self.ffprobe, segment.path)
+        loudness, voice, sounds = extract_audio(self.ffmpeg, info, idle, classifier=classifier)
+        motion = extract_motion(self.ffmpeg, info, idle)
+        self.history.append(segment, loudness, voice, sounds, motion)
+
+    def _make_clips(self, segments, analyzed, chat, database, final: bool) -> None:
+        if not segments or (analyzed < WARMUP_SECONDS and not final):
+            return
+        segments = [s for s in segments if s.path.exists()]
+        if not segments:
+            return
+        current = self.settings
+        events = self._calibrator.apply(
+            self.history.events(chat.messages(since=self.history.start))
+        )
+        ready = []
+        for event in events:
+            # Одно событие видно на многих проходах: считаем его один раз.
+            if not any(a - 3 <= event.peak <= b + 3 for a, b in self._seen) and (
+                final or event.end + SETTLE_SECONDS <= analyzed
+            ):
+                self._seen.append((event.start, event.end))
+                self.report.events += 1
+            if event.score < current.interest_threshold:
+                continue
+            if current.require_evidence and not confirmed(event):
+                continue
+            # Ждём, пока событие закончится и будет записан контекст после него.
+            if not final and event.end + current.post_roll_seconds + SETTLE_SECONDS > analyzed:
+                continue
+            if event.peak >= segments[0].start and not self._covered(event):
+                ready.append(event)
+        # Лимит достаётся сначала самым сильным событиям.
+        saved_before = self.report.saved
+        for event in sorted(ready, key=lambda e: -e.score):
+            if self.cancel.is_set() and self.report.saved > saved_before:
+                break
+            if self._covered(event):
+                continue
+            if not self._budget.take(analyzed):
+                self._skipped.append((event.start, event.end))
+                continue
+            self._save(event, segments, analyzed, database)
+
+    def _covered(self, event: Event) -> bool:
+        return any(
+            start - REPEAT_GAP <= event.peak <= end + REPEAT_GAP
+            for start, end in (*self._handled, *self._skipped)
+        )
+
+    def _save(self, event: Event, segments, analyzed: float, database) -> None:
+        current = self.settings
+        start, end = clip_bounds(
+            event, np.concatenate((np.zeros(self.history.first), self.history.loudness)),
+            analyzed, current.clip_min_seconds, current.clip_max_seconds,
+            current.pre_roll_seconds, current.post_roll_seconds,
+        )
+        # Соседние клипы не должны повторять друг друга.
+        earlier = [b for a, b in self._handled if a < start < b]
+        if earlier:  # убираем повтор, но не делаем клип короче минимума
+            start = max(start, min(max(earlier), event.start, end - current.clip_min_seconds))
+        start = max(start, segments[0].start)  # более ранняя запись уже удалена
+        needed = [s for s in segments if s.end > start and s.start < end]
+        if not needed:
+            return
+        self._handled.append((start, end))
+        joined = needed[0].path.parent / "clip_source.ts"
+        try:
+            join_segments(self.ffmpeg, needed, joined)
+            info = probe(self.ffprobe, joined)
+            day = date.today().isoformat()
+            target = free_name(
+                clip_folder(current.library_root, self.channel, day), f"{self.channel}_{day}"
+            )
+            offset = max(start - needed[0].start, 0.0)
+            length = min(end - start, info.duration - offset)
+            export_clip(self.ffmpeg, self.ffprobe, info, offset, length, target,
+                        self.preset, current.encoder, banner=self._banner)
+            total = length + (self._banner.info.duration if self._banner else 0)
+            source = self._keep_source(joined, target.stem)
+            clip_id = database.add_clip(NewClip(
+                streamer=self.channel, title=target.stem, file_path=str(target),
+                stream_date=day, duration=total, size_bytes=target.stat().st_size,
+                score=event.score, event_start=event.start, event_end=event.end,
+                preset_name=self.preset.name, features=event.features,
+                preset_json=json.dumps(asdict(self.preset), ensure_ascii=False),
+                source_path=source, source_start=offset, source_duration=length,
+                source_owned=source is not None,
+                banner_info=self._banner.description() if self._banner else None,
+                thumbnail_path=make_thumbnail(
+                    self.ffmpeg, target, total, current.library_root
+                ),
+            ))
+        except MediaError as error:
+            # Один неудачный клип не должен останавливать анализ эфира.
+            log.error("Клип не создан: %s", error)
+            self.report.message = f"Часть клипов не создана: {error}"
+            return
+        finally:
+            joined.unlink(missing_ok=True)
+        self.report.saved += 1
+        self.on_clip(SavedClip(Clip(start, end, event), target, clip_id))
+
+    def _keep_source(self, joined: Path, stem: str) -> str | None:
+        """Сохраняет исходный фрагмент для редактора. Неудача не отменяет клип."""
+        if not self.settings.keep_sources:
+            return None
+        target = Path(self.settings.library_root) / SOURCES_DIR / f"{stem}_{time.time_ns()}.ts"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(joined, target)
+        except OSError as error:
+            log.warning("Исходник клипа не сохранён: %s", error)
+            return None
+        return str(target)
+
+    def _cleanup(self, segments, analyzed: float) -> None:
+        for segment in segments:
+            if segment.end < analyzed - KEEP_SECONDS:
+                segment.path.unlink(missing_ok=True)

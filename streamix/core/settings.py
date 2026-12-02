@@ -1,0 +1,106 @@
+"""Настройки пользователя, сохраняемые между запусками."""
+
+import json
+import logging
+import os
+from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+ENCODERS = ("auto", "nvenc", "software")
+
+# Допустимые диапазоны числовых настроек.
+LIMITS = {
+    "interest_threshold": (0, 100),
+    "clip_min_seconds": (5, 120),
+    "clip_max_seconds": (5, 120),
+    "pre_roll_seconds": (0, 30),
+    "post_roll_seconds": (0, 30),
+    "banner_width": (10, 100),
+    "banner_height": (5, 100),
+    "banner_x": (0, 100),
+    "banner_y": (0, 100),
+    "banner_volume": (0, 200),
+    "banner_moment": (10, 90),
+    "preview_volume": (0, 100),
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    library_root: str = ""
+    interest_threshold: int = 40
+    clip_min_seconds: int = 15
+    clip_max_seconds: int = 30
+    pre_roll_seconds: int = 6
+    post_roll_seconds: int = 4
+    encoder: str = "auto"
+    ffmpeg_dir: str = ""
+    window_geometry: str = ""
+    preset: str = "Размытый фон"
+    banner_enabled: bool = False
+    banner_path: str = ""
+    banner_width: int = 90
+    banner_height: int = 40
+    banner_x: int = 50
+    banner_y: int = 50
+    banner_volume: int = 100
+    banner_moment: int = 50
+    preview_volume: int = 60  # только предпросмотр, на клипы не влияет
+    keep_sources: bool = True  # исходные фрагменты эфира для редактора клипов
+    theme: str = "classic"
+    performance_mode: bool = False  # без анимаций, для слабых компьютеров
+    require_evidence: bool = True  # клип только при смехе, крике или реакции чата
+    local_streamer: str = "Local"
+
+    def normalized(self) -> "Settings":
+        """Копия с исправленными типами и значениями вне диапазона."""
+        values = {}
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if type(value) is not type(field.default):
+                value = field.default
+            if field.name in LIMITS:
+                low, high = LIMITS[field.name]
+                value = min(max(value, low), high)
+            values[field.name] = value
+        if values["encoder"] not in ENCODERS:
+            values["encoder"] = "auto"
+        values["clip_max_seconds"] = max(values["clip_max_seconds"], values["clip_min_seconds"])
+        return Settings(**values)
+
+
+class SettingsManager:
+    def __init__(self, path: Path):
+        self.path = path
+        self.current = self._load()
+
+    def _load(self) -> Settings:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("ожидался объект JSON")
+        except FileNotFoundError:
+            return Settings()
+        except (OSError, ValueError) as error:
+            backup = self.path.with_suffix(".broken.json")
+            log.warning("Настройки повреждены (%s), копия: %s", error, backup)
+            try:
+                os.replace(self.path, backup)
+            except OSError:
+                log.exception("Не удалось сохранить копию настроек")
+            return Settings()
+        known = {field.name for field in fields(Settings)}
+        return Settings(**{k: v for k, v in data.items() if k in known}).normalized()
+
+    def update(self, **changes) -> Settings:
+        updated = replace(self.current, **changes).normalized()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(asdict(updated), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(temporary, self.path)
+        self.current = updated
+        return updated
