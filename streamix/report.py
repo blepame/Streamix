@@ -19,7 +19,7 @@ _PATH = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\)[^\n\"']*")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 SETTING_NAMES = (
     "interest_threshold", "clip_min_seconds", "clip_max_seconds", "pre_roll_seconds",
-    "post_roll_seconds", "encoder", "require_evidence",
+    "post_roll_seconds", "encoder", "require_evidence", "scoring_mode",
 )
 
 
@@ -32,7 +32,7 @@ def scrub(text: str, names: list[str]) -> str:
 
 def build_report(
     database: Database, settings: Settings, log_file: Path, target: Path,
-    user_name: str | None = None,
+    user_name: str | None = None, include_chat: bool = False,
 ) -> int:
     """Пишет zip и возвращает число клипов в нём."""
     rows = database.report_rows()
@@ -47,8 +47,15 @@ def build_report(
             "liked": None if row["liked"] is None else bool(row["liked"]),
             "reasons": json.loads(row["reasons"] or "[]"),
             "features": json.loads(row["features"] or "{}"),
+            "metrics": json.loads(row["metrics"] or "{}"),
         })
+        if include_chat:
+            clips[-1]["chat"] = json.loads(row["chat"] or "[]")
     names = [*numbers, user_name or Path.home().name]
+    for clip in clips:  # в сообщениях чата тоже могут быть ссылки и имена
+        clip_chat = [[moment, scrub(text, names)] for moment, text in clip.get("chat", [])]
+        if include_chat:
+            clip["chat"] = clip_chat
     try:
         lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_LINES:]
     except OSError:

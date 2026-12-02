@@ -48,6 +48,10 @@ MIGRATIONS = (
     ALTER TABLE clips ADD COLUMN source_owned INTEGER;
     ALTER TABLE clips ADD COLUMN preset_json TEXT;
     """,
+    """
+    ALTER TABLE clips ADD COLUMN metrics TEXT;
+    ALTER TABLE clips ADD COLUMN chat TEXT;
+    """,
 )
 
 
@@ -72,6 +76,8 @@ class NewClip:
     source_duration: float = 0.0
     source_owned: bool = False
     preset_json: str | None = None
+    metrics: dict | None = None  # числа по всему клипу
+    chat: list | None = None     # лента чата без ников: [секунда, текст]
 
 
 class Database:
@@ -116,8 +122,9 @@ class Database:
                 """INSERT INTO clips(streamer_id, title, file_path, thumbnail_path, stream_date,
                        duration, size_bytes, score, category, event_start, event_end,
                        preset_name, banner_info, features,
-                       source_path, source_start, source_duration, source_owned, preset_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       source_path, source_start, source_duration, source_owned, preset_json,
+                       metrics, chat)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     streamer_id, clip.title, clip.file_path, clip.thumbnail_path,
                     clip.stream_date, clip.duration, clip.size_bytes, clip.score,
@@ -126,6 +133,8 @@ class Database:
                     json.dumps(clip.features) if clip.features else None,
                     clip.source_path, clip.source_start, clip.source_duration,
                     int(clip.source_owned), clip.preset_json,
+                    json.dumps(clip.metrics) if clip.metrics else None,
+                    json.dumps(clip.chat, ensure_ascii=False) if clip.chat else None,
                 ),
             )
             return cursor.lastrowid
@@ -152,10 +161,10 @@ class Database:
                 """INSERT INTO clips(streamer_id, title, file_path, thumbnail_path, stream_date,
                        duration, size_bytes, score, category, event_start, event_end,
                        preset_name, banner_info, source_path, source_start, source_duration,
-                       source_owned, preset_json)
+                       source_owned, preset_json, metrics, chat)
                    SELECT streamer_id, ?, ?, ?, stream_date, ?, ?, score, category, event_start,
                        event_end, preset_name, ?, source_path, source_start, source_duration,
-                       source_owned, preset_json FROM clips WHERE file_path = ?""",
+                       source_owned, preset_json, metrics, chat FROM clips WHERE file_path = ?""",
                 (Path(target).stem, target, thumbnail_path, duration, size_bytes,
                  json.dumps(banner_info, ensure_ascii=False), source),
             ).lastrowid
@@ -203,7 +212,7 @@ class Database:
         """Все клипы для отчёта, включая те, чьи файлы уже удалены."""
         return self._connection.execute(
             """SELECT streamers.name AS streamer, created_at, score, duration, liked, reasons,
-                   features FROM clips JOIN streamers ON streamers.id = streamer_id
+                   features, metrics, chat FROM clips JOIN streamers ON streamers.id = streamer_id
                ORDER BY clips.id"""
         ).fetchall()
 

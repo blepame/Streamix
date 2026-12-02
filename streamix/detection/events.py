@@ -23,6 +23,8 @@ REASON_LABELS = {
 
 
 def confirmed(event: "Event") -> bool:
+    if event.approved is not None:
+        return event.approved
     return any(name in EVIDENCE for name in event.reasons)
 
 
@@ -41,6 +43,7 @@ class Event:
     reasons: tuple[str, ...]
     # Значения сигналов во время события: по ним учится калибровка.
     features: dict[str, float] = field(default_factory=dict, compare=False)
+    approved: bool | None = None  # решение другой формулы; None — обычное правило
 
 
 @dataclass(frozen=True)

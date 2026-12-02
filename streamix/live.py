@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -26,6 +27,7 @@ from streamix.core.database import Database, NewClip
 from streamix.core.environment import NO_WINDOW, free_space_bytes
 from streamix.core.settings import Settings
 from streamix.detection.calibration import Calibrator
+from streamix.detection.formula import clip_metrics, rescore
 from streamix.detection.events import (
     CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events, manual_event,
 )
@@ -41,6 +43,8 @@ WARMUP_SECONDS = 60     # раньше сравнивать не с чем
 SETTLE_SECONDS = 8      # чат запаздывает: даём ему дойти, прежде чем оценивать
 MIN_FREE_BYTES = 2 * 1024 ** 3
 BUFFER_DIR = ".streamix_buffer"
+CHAT_BEFORE, CHAT_AFTER, CHAT_LIMIT = 5.0, 12.0, 600  # лента чата вокруг клипа
+MENTION = re.compile(r"@\w+")
 MANUAL_TAIL = 2       # столько секунд после нажатия попадает в ручной клип
 TRIM_MARGIN = 10      # запас исходника по краям: в редакторе клип можно удлинить
 SOURCES_DIR = ".sources"
@@ -93,6 +97,7 @@ class History:
         self.voice = np.zeros(0)
         self.motion = np.zeros(0)
         self.sounds: list[dict[str, float]] = []
+        self.mode = "classic"
 
     @property
     def start(self) -> float:
@@ -131,6 +136,16 @@ class History:
             **chat,
         }, {"speech": audio.speech}
 
+    def series(self) -> tuple:
+        """(громкость, повышенный голос, речь, движение) от self.start."""
+        audio = signals_from_features(self.loudness, self.voice, self.sounds)
+        return self.loudness, audio.excitement, audio.speech, self.motion
+
+    def metrics(self, start: float, end: float) -> dict:
+        if not len(self.loudness):
+            return {}
+        return clip_metrics(start - self.start, end - self.start, *self.series())
+
     def _absolute(self, event: Event) -> Event:
         return replace(event, start=event.start + self.start, end=event.end + self.start,
                        peak=event.peak + self.start)
@@ -140,7 +155,10 @@ class History:
         if not len(self.loudness):
             return []
         signals, context = self.signals(chat_messages)
-        return [self._absolute(e) for e in find_events(signals, context=context)]
+        events = find_events(signals, context=context)
+        if self.mode == "new":
+            events = rescore(events, self.series(), len(self.loudness) * HOP)
+        return [self._absolute(e) for e in events]
 
     def marked(self, chat_messages, start: float, end: float) -> Event:
         """Описание отрезка, отмеченного пользователем."""
@@ -190,6 +208,8 @@ class LiveSession:
         self.cancel = cancel
         self.on_status, self.on_clip = on_status, on_clip
         self.history = History()
+        self.history.mode = settings.scoring_mode
+        self._chat = None
         self.report = LiveReport()
         self._handled: list[tuple[float, float]] = []  # отрезки, уже ставшие клипами
         self._seen: list[tuple[float, float]] = []     # уже посчитанные события
@@ -222,6 +242,7 @@ class LiveSession:
             self._calibrator = Calibrator(database.answers())
             recorder = Recorder(self.ffmpeg, stream, buffer)
             chat.start()
+            self._chat = chat
             self._loop(recorder, chat, classifier, database)
         finally:
             if recorder:
@@ -394,6 +415,8 @@ class LiveSession:
                 preset_json=json.dumps(asdict(self.preset), ensure_ascii=False),
                 source_path=source, source_start=offset, source_duration=length,
                 source_owned=source is not None,
+                metrics={**self.history.metrics(start, end), "mode": current.scoring_mode},
+                chat=self._chat_around(start, end),
                 banner_info=self._banner.description() if self._banner else None,
                 thumbnail_path=make_thumbnail(
                     self.ffmpeg, target, total, current.library_root
@@ -410,6 +433,16 @@ class LiveSession:
             joined.unlink(missing_ok=True)
         self.report.saved += 1
         self.on_clip(SavedClip(Clip(start, end, event), target, clip_id))
+
+    def _chat_around(self, start: float, end: float) -> list:
+        """Сообщения вокруг клипа: [секунда от начала клипа, текст]. Ники не сохраняются."""
+        if self._chat is None:
+            return []
+        return [
+            [round(m.time - start, 1), MENTION.sub("@…", m.text)[:200]]
+            for m in self._chat.messages(since=start - CHAT_BEFORE)
+            if m.time <= end + CHAT_AFTER
+        ][:CHAT_LIMIT]
 
     def _keep_source(self, joined: Path, stem: str) -> str | None:
         """Сохраняет исходный фрагмент для редактора. Неудача не отменяет клип."""

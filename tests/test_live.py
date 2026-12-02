@@ -1,6 +1,7 @@
 """Прямой эфир на имитации: поток из файла и поддельный чат. Сеть не используется."""
 
 import io
+import json
 import socket
 import subprocess
 import tempfile
@@ -121,6 +122,13 @@ class LiveSessionTest(unittest.TestCase):
         self.assertEqual((result.width, result.height), (1080, 1920))
         self.assertAlmostEqual(result.duration, clip.end - clip.start, delta=0.6)
         self.assertTrue(chat.stopped)
+        database = Database(self.folder / "db.sqlite")
+        (saved_row,) = database.report_rows()
+        database.close()
+        messages = json.loads(saved_row["chat"])
+        self.assertEqual(messages[0][1], "АХАХАХАХ")
+        self.assertEqual(len(messages[0]), 2)  # только время и текст, без ника
+        self.assertIn("motion", json.loads(saved_row["metrics"]))
         database = Database(self.folder / "db.sqlite")
         row = database.existing_clips()[0]
         database.close()
