@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -18,6 +19,7 @@ from streamix.core.settings import SettingsManager
 from streamix.ui import animations
 from streamix.ui.animations import PressFeedback
 from streamix.ui.main_window import MainWindow
+from streamix.ui.startup import StartupGuide
 from streamix.ui.taskbar import set_window_identity
 from streamix.ui.theme import apply_theme
 from streamix.ui.wheel_guard import WheelGuard
@@ -59,6 +61,8 @@ def run() -> int:
     window = MainWindow(settings, database)
     set_window_identity(int(window.winId()))
     window.show()
+    guide = StartupGuide(window, settings)
+    QTimer.singleShot(0, guide.start)  # после того как окно появится на экране
     try:
         return app.exec()
     finally:

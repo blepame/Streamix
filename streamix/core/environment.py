@@ -72,6 +72,36 @@ def check_ffmpeg(directory: str = "") -> FFmpegStatus:
     return FFmpegStatus(ffmpeg, ffprobe, bool(ffmpeg) and nvenc_works(ffmpeg))
 
 
+def _tool_problem(name: str, path: str | None) -> str:
+    """Пустая строка, если программа найдена и запускается."""
+    if not path:
+        return f"{name}.exe не найден."
+    try:
+        result = subprocess.run(
+            [path, "-version"], capture_output=True, timeout=20, creationflags=NO_WINDOW
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"{name}.exe не запускается: {error}"
+    if result.returncode:
+        return f"{name}.exe не запускается (код {result.returncode}): возможно, файл повреждён."
+    return ""
+
+
+def ffmpeg_problem(directory: str = "") -> str:
+    """Что мешает работе FFmpeg и FFprobe; пустая строка, если всё в порядке."""
+    problems = [_tool_problem(n, find_tool(n, directory)) for n in ("ffmpeg", "ffprobe")]
+    return "\n".join(p for p in problems if p)
+
+
+def folder_problem(directory: str) -> str:
+    """То же для конкретной папки, без поиска в других местах."""
+    found = {name: find_in(name, directory) for name in ("ffmpeg", "ffprobe")}
+    missing = [f"{name}.exe" for name, path in found.items() if not path]
+    if missing:
+        return f"В выбранной папке нет файлов {' и '.join(missing)}."
+    return "\n".join(p for p in (_tool_problem(n, path) for n, path in found.items()) if p)
+
+
 def free_space_bytes(folder: str) -> int | None:
     """Свободное место на диске папки; сама папка может ещё не существовать."""
     if not folder:
