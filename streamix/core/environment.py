@@ -22,10 +22,29 @@ def bundled_tool_folders(app_folder: Path) -> list[Path]:
     return [root / "bin", *sorted(root.glob("*/bin"), reverse=True)]
 
 
+def search_folders(directory: Path) -> list[Path]:
+    """Сама папка и то, где в ней обычно лежат программы: bin, <версия>\\bin, ffmpeg\\<версия>\\bin."""
+    nested = []
+    for pattern in ("bin", "*/bin", "*/*/bin"):
+        nested += sorted(directory.glob(pattern), reverse=True)  # новые версии первыми
+    return [directory, *nested]
+
+
+def find_in(name: str, directory: str) -> str | None:
+    """Программа в указанной папке или вложенных в неё."""
+    for folder in search_folders(Path(directory)):
+        if found := shutil.which(name, path=str(folder)):
+            return found
+    return None
+
+
 def find_tool(name: str, directory: str = "") -> str | None:
-    """Путь к программе: из папки в настройках; иначе из папки установки, затем из PATH."""
-    if directory:
-        return shutil.which(name, path=directory)
+    """Путь к программе: папка из настроек, затем папка установки, затем PATH.
+
+    Неверно указанная папка не оставляет программу без FFmpeg.
+    """
+    if directory and (found := find_in(name, directory)):
+        return found
     if getattr(sys, "frozen", False):
         for folder in bundled_tool_folders(Path(sys.executable).parent):
             if found := shutil.which(name, path=str(folder)):

@@ -167,6 +167,16 @@ class EnvironmentTest(TemporaryDirectoryTest):
             self.assertEqual(Path(find_tool("ffmpeg")).parent, newest)
         self.assertNotEqual(find_tool("ffmpeg") and Path(find_tool("ffmpeg")).parent, newest)
 
+    def test_ffmpeg_is_found_from_any_upper_folder(self):
+        tools = self.folder / "Streamix/ffmpeg/ffmpeg-9.1-essentials_build/bin"
+        tools.mkdir(parents=True)
+        (tools / "ffmpeg.exe").write_bytes(b"x")
+        for chosen in (tools, tools.parent, tools.parent.parent, tools.parent.parent.parent):
+            self.assertEqual(Path(find_tool("ffmpeg", str(chosen))).parent, tools, chosen)
+
+    def test_wrong_ffmpeg_folder_falls_back_to_path(self):
+        self.assertEqual(find_tool("ffmpeg", str(self.folder)), find_tool("ffmpeg"))
+
     def test_format_size(self):
         self.assertEqual(format_size(512), "512 Б")
         self.assertEqual(format_size(19_293_798), "18.4 МБ")
