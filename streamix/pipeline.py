@@ -4,7 +4,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from streamix.analysis.audio import analyze_audio
@@ -21,6 +21,7 @@ from streamix.detection.events import Clip, confirmed, find_events, plan_clips
 from streamix.detection.formula import clip_metrics, rescore
 from streamix.media.probe import MediaError, MediaInfo
 from streamix.media.runner import Cancelled
+from streamix.media.ts import is_ts, repack
 
 log = logging.getLogger(__name__)
 
@@ -106,13 +107,20 @@ def process_video(
         day = stream_date(info.path)
         folder = clip_folder(settings.library_root, streamer, day)
         database = Database(database_path)  # соединение SQLite нельзя делить между потоками
+        export_info, repacked = info, None
         try:
+            if clips and is_ts(info.path):
+                on_progress("Подготовка записи", 0.6)
+                repacked = folder / f"{streamer}_{day}.repack.part.mp4"
+                folder.mkdir(parents=True, exist_ok=True)
+                repack(ffmpeg, info.path, repacked, info.duration, cancel)
+                export_info = replace(info, path=repacked)
             for number, clip in enumerate(clips):
                 stage = f"Создание клипа {number + 1} из {len(clips)}"
                 target = free_name(folder, f"{streamer}_{day}")
                 length = clip.end - clip.start
                 export_clip(
-                    ffmpeg, ffprobe, info, clip.start, length, target, preset,
+                    ffmpeg, ffprobe, export_info, clip.start, length, target, preset,
                     settings.encoder, cancel,
                     lambda p: on_progress(stage, 0.6 + 0.4 * (number + p) / len(clips)),
                     banner,
@@ -135,6 +143,8 @@ def process_video(
                 on_clip(SavedClip(clip, target, clip_id))
         finally:
             database.close()
+            if repacked:
+                repacked.unlink(missing_ok=True)
         on_progress("Готово", 1.0)
     except Cancelled:
         report.cancelled = True

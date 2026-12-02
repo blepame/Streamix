@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from streamix.core.environment import NO_WINDOW
 from streamix.media.probe import MediaError, MediaInfo
 from streamix.media.stream import stream_ffmpeg
+from streamix.media.ts import seek_args
 
 FPS = 30
 
@@ -18,7 +19,8 @@ def preview_size(info: MediaInfo, width: int) -> tuple[int, int]:
 
 
 def _command(ffmpeg: str, info: MediaInfo, start: float, size: tuple[int, int]) -> list[str]:
-    return [ffmpeg, "-ss", f"{start:.3f}", "-i", str(info.path), "-map", "0:v:0", "-an",
+    before, after = seek_args(info.path, start)
+    return [ffmpeg, *before, "-i", str(info.path), *after, "-map", "0:v:0", "-an",
             "-vf", f"fps={FPS},scale={size[0]}:{size[1]}", "-pix_fmt", "rgb24"]
 
 
@@ -55,7 +57,8 @@ def audio_chunks(
     cancel: threading.Event,
 ) -> Iterator[bytes]:
     """PCM s16 стерео порциями длиной в один кадр предпросмотра."""
-    command = [ffmpeg, "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(info.path),
+    before, after = seek_args(info.path, start)
+    command = [ffmpeg, *before, "-i", str(info.path), *after, "-t", f"{duration:.3f}",
                "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(rate), "-f", "s16le", "pipe:1"]
     length = rate // FPS * 4
     for chunk in stream_ffmpeg(command, length, cancel):
