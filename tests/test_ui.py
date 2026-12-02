@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -64,6 +65,22 @@ class MainWindowTest(unittest.TestCase):
             dialog.boxes["too_short"].setChecked(True)
             self.assertEqual(dialog.reasons(), ("silent", "too_short"))
 
+            # Настройки сохраняются сами, без кнопки.
+            page.numbers["interest_threshold"].setValue(55)
+            page.require_evidence.setChecked(False)
+            started = time.time()
+            while SettingsManager(settings.path).current.interest_threshold != 55:
+                self.assertLess(time.time() - started, 5)
+                app.processEvents()
+                time.sleep(0.02)
+            self.assertFalse(SettingsManager(settings.path).current.require_evidence)
+            page.ffmpeg_edit.setText(str(root))
+            page.save()
+            self.assertIn("нет ffmpeg", page.status.text())
+            page.ffmpeg_edit.setText("")
+            page.save()
+            page.numbers["pre_roll_seconds"].setValue(9)  # окно закроют раньше таймера
+
             presets = window.presets_page
             self.assertTrue(presets.create("Мой пресет"))
             presets.sliders["zoom"].setValue(150)
@@ -95,6 +112,7 @@ class MainWindowTest(unittest.TestCase):
                 self.assertEqual((button.text(), button.isEnabled()), ("Запустить анализ", True))
 
             window.close()
+            self.assertEqual(SettingsManager(settings.path).current.pre_roll_seconds, 9)
             QThreadPool.globalInstance().waitForDone()
             app.processEvents()
             database.close()

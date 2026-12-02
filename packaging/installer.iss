@@ -2,7 +2,7 @@
 ; FFmpeg не вкладывается, а скачивается при установке и проверяется по SHA-256.
 
 #define AppName "Streamix"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define FFmpegVersion "9.1"
 #define FFmpegArchive "ffmpeg-" + FFmpegVersion + "-essentials_build.7z"
 #define FFmpegUrl "https://github.com/GyanD/codexffmpeg/releases/download/" + FFmpegVersion + "/" + FFmpegArchive

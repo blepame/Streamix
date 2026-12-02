@@ -1,6 +1,7 @@
 import logging
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QPushButton, QSpinBox,
@@ -8,6 +9,7 @@ from PySide6.QtWidgets import (
 
 from streamix.core.constants import LISTS_DIR_NAME
 from streamix.core.database import Database
+from streamix.core.environment import find_in
 from streamix.core.settings import LIMITS, SettingsManager
 from streamix.ui import animations
 from streamix.ui.cleanup_panel import CleanupPanel
@@ -82,18 +84,39 @@ class SettingsPage(Page):
         form.addRow("Отбор клипов", self.require_evidence)
         self.body.addWidget(frame)
 
-        row = QHBoxLayout()
-        save = QPushButton("Сохранить")
-        save.setObjectName("primary")
-        save.clicked.connect(self.save)
-        row.addWidget(save)
-        self.status = label("", "muted")
-        row.addWidget(self.status, 1)
-        self.body.addLayout(row)
+        self.status = label("Изменения сохраняются автоматически.", "muted")
+        self.body.addWidget(self.status)
         self.cleanup = CleanupPanel(settings, database, is_busy, self)
         self.body.addWidget(self.cleanup.frame)
         self.body.addStretch()
+        self._loading = False
         self.load()
+        self._connect_autosave()
+
+    def _connect_autosave(self) -> None:
+        # Короткая задержка объединяет серию щелчков по стрелкам в одно сохранение.
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(400)
+        self._timer.timeout.connect(self.save)
+        for box in self.numbers.values():
+            box.setKeyboardTracking(False)  # не сохранять недопечатанное число
+            box.valueChanged.connect(self._changed)
+        self.encoder_box.currentIndexChanged.connect(self._changed)
+        for check in (self.keep_sources, self.require_evidence):
+            check.toggled.connect(self._changed)
+        for edit in (self.library_edit, self.ffmpeg_edit):
+            edit.editingFinished.connect(self._changed)
+
+    def _changed(self, *_) -> None:
+        if not self._loading:
+            self._timer.start()
+
+    def shutdown(self) -> None:
+        """Сохраняет то, что ещё не успело сохраниться перед закрытием окна."""
+        for box in self.numbers.values():
+            box.interpretText()
+        self.save()
 
     def _change_performance(self, on: bool) -> None:
         """Действует и запоминается сразу."""
@@ -121,6 +144,7 @@ class SettingsPage(Page):
             folder = QFileDialog.getExistingDirectory(self, title, edit.text())
             if folder:
                 edit.setText(str(Path(folder)))
+                self._changed()
 
         button.clicked.connect(browse)
         row.addWidget(edit, 1)
@@ -129,6 +153,7 @@ class SettingsPage(Page):
         return edit
 
     def load(self) -> None:
+        self._loading = True
         current = self.settings.current
         self.library_edit.setText(current.library_root)
         self.ffmpeg_edit.setText(current.ffmpeg_dir)
@@ -137,18 +162,28 @@ class SettingsPage(Page):
         for key, box in self.numbers.items():
             box.setValue(getattr(current, key))
         self.encoder_box.setCurrentIndex(self.encoder_box.findData(current.encoder))
+        self._loading = False
 
     def save(self) -> None:
+        self._timer.stop()
         root = self.library_edit.text().strip()
+        warning = ""
         try:
             if root:
-                if not Path(root).is_absolute():
-                    self.status.setText("Укажите полный путь к папке сохранения.")
-                    return
-                (Path(root) / LISTS_DIR_NAME).mkdir(parents=True, exist_ok=True)
+                if Path(root).is_absolute():
+                    (Path(root) / LISTS_DIR_NAME).mkdir(parents=True, exist_ok=True)
+                else:
+                    warning = "Укажите полный путь к папке сохранения, прежняя оставлена."
+                    root = self.settings.current.library_root
+        except OSError as error:
+            log.warning("Папка сохранения: %s", error)
+            warning = f"Папка сохранения недоступна, прежняя оставлена: {error}"
+            root = self.settings.current.library_root
+        folder = self.ffmpeg_edit.text().strip().strip('"')
+        try:
             self.settings.update(
                 library_root=root,
-                ffmpeg_dir=self.ffmpeg_edit.text().strip(),
+                ffmpeg_dir=folder,
                 encoder=self.encoder_box.currentData(),
                 keep_sources=self.keep_sources.isChecked(),
                 require_evidence=self.require_evidence.isChecked(),
@@ -158,5 +193,9 @@ class SettingsPage(Page):
             log.exception("Не удалось сохранить настройки")
             self.status.setText(f"Не удалось сохранить: {error}")
             return
-        self.load()
-        self.status.setText("Настройки сохранены.")
+        if folder and not (find_in("ffmpeg", folder) and find_in("ffprobe", folder)):
+            warning = (f"{warning} В указанной папке нет ffmpeg и ffprobe: "
+                       "программа поищет их сама.").strip()
+        if not warning:
+            self.load()
+        self.status.setText(warning or "Настройки сохранены.")

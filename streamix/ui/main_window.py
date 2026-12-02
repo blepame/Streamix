@@ -102,6 +102,7 @@ class MainWindow(QMainWindow):
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.analysis.shutdown()
         self.presets_page.shutdown()
+        self.settings_page.shutdown()
         QThreadPool.globalInstance().waitForDone(60000)
         geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
         try:
