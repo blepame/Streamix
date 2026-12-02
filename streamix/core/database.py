@@ -184,16 +184,28 @@ class Database:
     def update_render(
         self, clip_id: int, duration: float, size_bytes: int, preset_name: str,
         preset_json: str, banner_info: dict | None, thumbnail_path: str | None,
+        source_start: float | None = None, source_duration: float | None = None,
     ) -> None:
         """Клип пересобран в редакторе. Оценка и ответ пользователя не меняются."""
         with self._connection:
             self._connection.execute(
                 """UPDATE clips SET duration = ?, size_bytes = ?, preset_name = ?,
                        preset_json = ?, banner_info = ?,
-                       thumbnail_path = COALESCE(?, thumbnail_path) WHERE id = ?""",
+                       thumbnail_path = COALESCE(?, thumbnail_path),
+                       source_start = COALESCE(?, source_start),
+                       source_duration = COALESCE(?, source_duration) WHERE id = ?""",
                 (duration, size_bytes, preset_name, preset_json,
-                 json.dumps(banner_info, ensure_ascii=False), thumbnail_path, clip_id),
+                 json.dumps(banner_info, ensure_ascii=False), thumbnail_path,
+                 source_start, source_duration, clip_id),
             )
+
+    def report_rows(self) -> list[sqlite3.Row]:
+        """Все клипы для отчёта, включая те, чьи файлы уже удалены."""
+        return self._connection.execute(
+            """SELECT streamers.name AS streamer, created_at, score, duration, liked, reasons,
+                   features FROM clips JOIN streamers ON streamers.id = streamer_id
+               ORDER BY clips.id"""
+        ).fetchall()
 
     def set_feedback(self, clip_id: int, liked: bool, reasons: tuple[str, ...] = ()) -> None:
         with self._connection:

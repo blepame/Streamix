@@ -4,12 +4,13 @@ import collections
 import json
 import logging
 import os
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QFile, QSize, Qt
+from PySide6.QtCore import QFile, QSize, QStandardPaths, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QMessageBox,
+    QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
 )
 
@@ -20,9 +21,11 @@ from streamix.clips.presets import Preset, PresetManager
 from streamix.core.constants import CATEGORY_LABELS
 from streamix.core.database import Database
 from streamix.core.environment import find_tool, format_size
+from streamix.core.paths import AppPaths
 from streamix.core.settings import SettingsManager
 from streamix.detection.events import reasons_from_features
 from streamix.media.probe import probe
+from streamix.report import build_report
 from streamix.ui import workers
 from streamix.ui.editor import ClipEditor, unavailable_reason
 from streamix.detection.calibration import REASONS, Calibrator
@@ -55,6 +58,15 @@ class LibraryPage(Page):
         ))
         self.calibration = label("", "muted")
         self.body.addWidget(self.calibration)
+        report_button = QPushButton("Собрать отчёт для разработчика…")
+        report_button.setToolTip(
+            "Оценки, сигналы и журнал без видео, путей, ников и имени пользователя"
+        )
+        report_button.clicked.connect(self.save_report)
+        report_row = QHBoxLayout()
+        report_row.addWidget(report_button)
+        report_row.addStretch()
+        self.body.addLayout(report_row)
 
         filters = QHBoxLayout()
         self.search = QLineEdit()
@@ -223,6 +235,26 @@ class LibraryPage(Page):
             except Exception as error:
                 log.warning("Просмотр: %s", error)
                 self.status.setText(str(error))
+
+    def save_report(self) -> None:
+        desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+        name = f"streamix-report-{datetime.now():%Y%m%d-%H%M}.zip"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить отчёт", str(Path(desktop) / name), "Архив (*.zip)"
+        )
+        if path:
+            self.write_report(Path(path))
+
+    def write_report(self, target: Path) -> None:
+        try:
+            count = build_report(
+                self.database, self.settings.current, AppPaths.default().log_file, target
+            )
+        except OSError as error:
+            log.warning("Отчёт: %s", error)
+            self.status.setText(f"Отчёт не сохранён: {error}")
+            return
+        self.status.setText(f"Отчёт сохранён ({count} клипов): {target.name}. Отправьте этот файл.")
 
     def edit_clip(self) -> None:
         if not (chosen := self._selected()):

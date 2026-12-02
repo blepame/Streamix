@@ -15,6 +15,7 @@ REASON_LEVEL = 0.35  # с такой силы сигнал считается п
 # обычный разговор чуть громче среднего иначе попадал в клипы.
 EVIDENCE = ("laugh", "shout", "chat_laugh", "chat_reaction", "chat_activity")
 REASON_LABELS = {
+    "manual": "вырезан вручную",
     "laugh": "смех", "shout": "крик", "chat_laugh": "смех в чате",
     "chat_reaction": "реакции чата", "chat_activity": "всплеск чата",
     "voice": "громкая реакция", "surprise": "резкий звук", "video": "картинка",
@@ -56,6 +57,26 @@ def _features(signals: dict[str, np.ndarray], length: int, first: int, last: int
         result[f"{name}_max"] = round(float(part.max()), 3)
         result[f"{name}_mean"] = round(float(part.mean()), 3)
     return result
+
+
+def manual_event(
+    signals: dict[str, np.ndarray], first: int, last: int,
+    context: dict[str, np.ndarray] | None = None,
+) -> Event:
+    """Момент, который отметил пользователь: берётся самое яркое место отрезка [first, last]."""
+    scores = timeline(signals)
+    first = max(min(first, len(scores) - 1), 0)
+    last = max(min(last, len(scores) - 1), first)
+    peak = first + int(np.argmax(scores[first:last + 1]))
+    low, high = max(peak - int(2 / HOP), first), min(peak + int(3 / HOP), last)
+    features = _features({**signals, **(context or {})}, len(scores), low, high)
+    features["manual_max"] = 1.0
+    reasons = ("manual",) + tuple(
+        name for name, values in signals.items()
+        if fit(values, len(scores))[low:high + 1].max() >= REASON_LEVEL
+    )
+    return Event(low * HOP, (high + 1) * HOP, peak * HOP, int(round(scores[peak])), reasons,
+                 features)
 
 
 def find_events(

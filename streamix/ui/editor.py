@@ -8,7 +8,8 @@ from dataclasses import asdict, fields
 from pathlib import Path
 
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout,
+    QCheckBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QPushButton, QScrollArea,
+    QVBoxLayout,
 )
 
 from streamix.clips.banner import banner_from_settings
@@ -34,6 +35,18 @@ def preset_from_json(text: str | None, fallback: Preset) -> Preset:
         return Preset(**{k: v for k, v in data.items() if k in known}).normalized()
     except (TypeError, ValueError, AttributeError):
         return fallback
+
+
+MIN_SECONDS = 3.0
+
+
+def trimmed(
+    start: float, duration: float, start_shift: float, end_shift: float, total: float,
+) -> tuple[float, float]:
+    """(начало, длительность) после подрезки, в пределах исходного файла."""
+    begin = min(max(start + start_shift, 0.0), max(total - MIN_SECONDS, 0.0))
+    end = min(max(start + duration + end_shift, begin + MIN_SECONDS), total)
+    return round(begin, 2), round(end - begin, 2)
 
 
 def unavailable_reason(clip) -> str:
@@ -67,6 +80,19 @@ class ClipEditor(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.controls)
         left.addWidget(scroll, 1)
+        trim = QFormLayout()
+        self.start_shift, self.end_shift = QDoubleSpinBox(), QDoubleSpinBox()
+        for box, title in ((self.start_shift, "Начало: раньше (−) / позже (+)"),
+                           (self.end_shift, "Конец: раньше (−) / позже (+)")):
+            box.setRange(-120, 120)
+            box.setSingleStep(1)
+            box.setDecimals(1)
+            box.setSuffix(" с")
+            box.valueChanged.connect(self._trim_changed)
+            trim.addRow(title, box)
+        self.length_info = label("", "muted")
+        trim.addRow("Длина клипа", self.length_info)
+        left.addLayout(trim)
         self.banner_box = QCheckBox("С баннером (настраивается в Presets → Баннер)")
         self.banner_box.setChecked(bool(json.loads(self.clip["banner_info"] or "null")))
         self.banner_box.setEnabled(bool(settings.current.banner_path))
@@ -95,10 +121,22 @@ class ClipEditor(QDialog):
         self.banner_box.toggled.connect(self._apply_banner)
         self.preview.set_preset(self.controls.preset)
         self._apply_banner()
+        self.length_info.setText(f"{self.clip['source_duration']:.1f} с")
         self.preview.load(
             Path(self.clip["source_path"]),
             (self.clip["source_start"], self.clip["source_duration"]),
         )
+
+    def _bounds(self) -> tuple[float, float]:
+        info = self.preview.info
+        start, duration = self.clip["source_start"], self.clip["source_duration"]
+        total = info.duration if info else start + duration
+        return trimmed(start, duration, self.start_shift.value(), self.end_shift.value(), total)
+
+    def _trim_changed(self, *_) -> None:
+        start, length = self._bounds()
+        self.length_info.setText(f"{length:.1f} с")
+        self.preview.set_range((start, length))
 
     def _apply_banner(self, *_) -> None:
         current = self.settings.current
@@ -125,6 +163,7 @@ class ClipEditor(QDialog):
             return
         self.preview.stop()
         clip, preset = self.clip, self.controls.preset
+        shifts = self.start_shift.value(), self.end_shift.value()
         with_banner = self.banner_box.isChecked()
         original = Path(clip["file_path"])
         rendered = original.with_name(f"{original.stem}.edit-{time.time_ns()}.mp4")
@@ -132,13 +171,16 @@ class ClipEditor(QDialog):
         def job():
             info = probe(ffprobe, Path(clip["source_path"]))
             banner = banner_from_settings(current, ffprobe) if with_banner else None
-            export_clip(ffmpeg, ffprobe, info, clip["source_start"], clip["source_duration"],
+            start, length = trimmed(
+                clip["source_start"], clip["source_duration"], *shifts, info.duration
+            )
+            export_clip(ffmpeg, ffprobe, info, start, length,
                         rendered, preset, current.encoder, banner=banner)
             duration = probe(ffprobe, rendered).duration
             thumbnail = None
             if current.library_root:
                 thumbnail = make_thumbnail(ffmpeg, rendered, duration, current.library_root)
-            return duration, thumbnail, banner.description() if banner else None
+            return duration, thumbnail, banner.description() if banner else None, (start, length)
 
         self.status.setText("Сохраняю…")
         self._busy(True)
@@ -150,7 +192,8 @@ class ClipEditor(QDialog):
         workers.start(self._task)
 
     def _rendered(self, rendered: Path, replace_original: bool, preset: Preset,
-                  duration: float, thumbnail: str | None, banner: dict | None) -> None:
+                  duration: float, thumbnail: str | None, banner: dict | None,
+                  part: tuple[float, float]) -> None:
         original = Path(self.clip["file_path"])
         target = original
         try:
@@ -172,10 +215,15 @@ class ClipEditor(QDialog):
             )
         self.database.update_render(
             clip_id, duration, target.stat().st_size, preset.name,
-            json.dumps(asdict(preset), ensure_ascii=False), banner, thumbnail,
+            json.dumps(asdict(preset), ensure_ascii=False), banner, thumbnail, *part,
         )
         self.clip = self.database.get_clip(self.clip["id"])
         self.result_path = target
+        if replace_original:  # новые границы стали исходными
+            for box in (self.start_shift, self.end_shift):
+                box.blockSignals(True)
+                box.setValue(0)
+                box.blockSignals(False)
         self._task = None
         self._busy(False)
         self.status.setText(f"Готово: {target.name}")
