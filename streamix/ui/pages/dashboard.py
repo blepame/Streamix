@@ -1,6 +1,6 @@
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QHeaderView, QLineEdit, QPushButton,
+    QAbstractItemView, QHBoxLayout, QHeaderView, QPushButton,
     QTableWidget, QTableWidgetItem,
 )
 
@@ -8,9 +8,10 @@ from streamix.core import environment
 from streamix.core.constants import CATEGORY_LABELS
 from streamix.core.database import Database
 from streamix.core.settings import SettingsManager
-from streamix.core.twitch_url import parse_channel
+from streamix.core.twitch_url import parse_channels
 from streamix.ui import workers
 from streamix.ui.pages.common import Page, card, label
+from streamix.ui.streams import StreamList
 
 COLUMNS = ("Название", "Стример", "Дата", "Интерес", "Длительность", "Размер")
 
@@ -18,7 +19,7 @@ COLUMNS = ("Название", "Стример", "Дата", "Интерес", "
 class DashboardPage(Page):
     open_settings = Signal()
     choose_video = Signal()
-    start_live = Signal(str)
+    start_live = Signal(list)
 
     def __init__(self, settings: SettingsManager, database: Database):
         super().__init__("Dashboard")
@@ -30,20 +31,20 @@ class DashboardPage(Page):
 
         start_card, start_layout = card()
         start_layout.addWidget(label("Анализ"))
+        self.streams = StreamList()
+        self.streams.changed.connect(self._validate_urls)
+        self.streams.submitted.connect(self._submit)
+        start_layout.addWidget(self.streams)
         row = QHBoxLayout()
-        self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("https://www.twitch.tv/канал")
-        self.url_edit.textChanged.connect(self._validate_url)
-        row.addWidget(self.url_edit, 1)
         self.start_button = QPushButton("Запустить анализ")
         self.start_button.setObjectName("primary")
         self.start_button.setEnabled(False)
-        self.start_button.clicked.connect(lambda: self.start_live.emit(self.url_edit.text()))
-        self.url_edit.textChanged.connect(lambda _: self._update_start_button())
+        self.start_button.clicked.connect(self._submit)
         row.addWidget(self.start_button)
         file_button = QPushButton("Выбрать видеофайл")
         file_button.clicked.connect(self.choose_video)
         row.addWidget(file_button)
+        row.addStretch()
         start_layout.addLayout(row)
         self.url_status = label("", "muted")
         start_layout.addWidget(self.url_status)
@@ -85,22 +86,30 @@ class DashboardPage(Page):
 
     def set_live(self, active: bool) -> None:
         self._live = active
+        self.streams.set_locked(active)
         self._update_start_button()
+
+    def _submit(self) -> None:
+        if self.start_button.isEnabled():
+            self.start_live.emit(self.streams.urls())
 
     def _update_start_button(self) -> None:
         self.start_button.setText("Идёт анализ…" if self._live else "Запустить анализ")
         self.start_button.setEnabled(
-            not self._live and parse_channel(self.url_edit.text()) is not None
+            not self._live and bool(parse_channels(self.streams.urls())[0])
         )
 
-    def _validate_url(self, text: str) -> None:
-        if not text.strip():
+    def _validate_urls(self) -> None:
+        urls = self.streams.urls()
+        channels, problem = parse_channels(urls)
+        if not any(url.strip() for url in urls):
             self.url_status.setText("")
-            return
-        channel = parse_channel(text)
-        self.url_status.setText(
-            f"Канал: {channel}" if channel else "Это не похоже на ссылку на Twitch-канал."
-        )
+        elif problem:
+            self.url_status.setText(problem)
+        else:
+            names = ", ".join(name for _, name in channels)
+            self.url_status.setText(f"{'Каналы' if len(channels) > 1 else 'Канал'}: {names}")
+        self._update_start_button()
 
     def refresh(self) -> None:
         current = self.settings.current

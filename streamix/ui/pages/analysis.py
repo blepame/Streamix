@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
     QHeaderView, QLineEdit, QProgressBar, QPushButton, QSlider, QTableWidget,
     QTableWidgetItem,
 )
@@ -17,22 +17,19 @@ from streamix.clips.exporter import export_clip, free_name
 from streamix.core.database import Database
 from streamix.core.environment import find_tool, format_size
 from streamix.core.settings import SettingsManager
-from streamix.core.twitch_url import parse_channel
 from streamix.detection.events import REASON_LABELS
-from streamix.live import LiveSession, LiveStatus
 from streamix.media.probe import MediaError, MediaInfo, probe
 from streamix.media.runner import Cancelled
 from streamix.pipeline import SavedClip, process_video
-from streamix.sources.chat import ChatReader
-from streamix.sources.twitch import open_stream
 from streamix.ui import workers
 from streamix.ui.feedback import Rating
-from streamix.ui import hotkey
+from streamix.ui.live_panel import LivePanel
 from streamix.ui.pages.common import Page, card, label
 
 log = logging.getLogger(__name__)
 
 MANUAL_DIR_NAME = "Manual"
+TABLE_COLUMNS = ("Клип", "Стример", "Фрагмент", "Оценка", "Сигналы", "Правдива?")
 VIDEO_FILTER = "Видео (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.flv);;Все файлы (*)"
 
 
@@ -45,7 +42,6 @@ class _Progress(QObject):
     changed = Signal(int)
     stage = Signal(str)
     clip = Signal(object)
-    live = Signal(object)
 
 
 class AnalysisPage(Page):
@@ -61,9 +57,6 @@ class AnalysisPage(Page):
         self.info: MediaInfo | None = None
         self.output: Path | None = None
         self._task = None
-        self._live = False
-        self._session = None
-        self._hotkey = hotkey.GlobalHotkey(self.cut_now)
         self._cancel = threading.Event()
         self._progress = _Progress()
 
@@ -85,31 +78,17 @@ class AnalysisPage(Page):
         file_layout.addWidget(self.file_info)
         self.body.addWidget(file_card)
 
-        live_card, live_layout = card()
-        live_layout.addWidget(label("Прямая трансляция Twitch"))
-        url_row = QHBoxLayout()
-        self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("https://www.twitch.tv/канал")
-        url_row.addWidget(self.url_edit, 1)
-        self.live_button = QPushButton("Запустить анализ")
-        self.live_button.setObjectName("primary")
-        self.live_button.clicked.connect(self.start_live)
-        self.url_edit.returnPressed.connect(self.start_live)
-        url_row.addWidget(self.live_button)
-        live_layout.addLayout(url_row)
-        self.live_info = label(
-            "Первые клипы появятся не раньше чем через минуту после запуска.", "muted"
+        self.live = LivePanel(
+            settings, self.database_path,
+            lambda: self.presets.get(self.preset_box.currentText()),
+            lambda: self._task is not None,
         )
-        live_layout.addWidget(self.live_info)
-        cut_row = QHBoxLayout()
-        self.cut_button = QPushButton("Вырезать сейчас")
-        self.cut_button.setEnabled(False)
-        self.cut_button.clicked.connect(self.cut_now)
-        cut_row.addWidget(self.cut_button)
-        self.cut_info = label("Во время эфира сохраняет последние секунды как клип.", "muted")
-        cut_row.addWidget(self.cut_info, 1)
-        live_layout.addLayout(cut_row)
-        self.body.addWidget(live_card)
+        self.live.starting.connect(self._live_starting)
+        self.live.changed.connect(self._update_buttons)
+        self.live.finished.connect(self._live_finished)
+        self.live.clip.connect(self._add_row)
+        self.live.clip.connect(lambda _: self.clip_added.emit())
+        self.body.addWidget(self.live)
 
         auto_card, auto_layout = card()
         auto_layout.addWidget(label("Ход анализа и клипы"))
@@ -128,8 +107,8 @@ class AnalysisPage(Page):
         auto_layout.addLayout(row)
         self.status = label("", "muted")
         auto_layout.addWidget(self.status)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(("Клип", "Фрагмент", "Оценка", "Сигналы", "Правдива?"))
+        self.table = QTableWidget(0, len(TABLE_COLUMNS))
+        self.table.setHorizontalHeaderLabels(TABLE_COLUMNS)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(36)
@@ -171,7 +150,6 @@ class AnalysisPage(Page):
         )
         self._progress.clip.connect(self._add_row)
         self._progress.clip.connect(lambda _: self.clip_added.emit())
-        self._progress.live.connect(self._show_live)
         self._update_buttons()
 
     def _seconds_box(self, minimum: float, value: float) -> QDoubleSpinBox:
@@ -184,20 +162,17 @@ class AnalysisPage(Page):
 
     @property
     def busy(self) -> bool:
-        return self._task is not None
+        return self._task is not None or self.live.active
 
     def _update_buttons(self) -> None:
         self.open_button.setEnabled(not self.busy)
-        self.live_button.setText("Идёт анализ…" if self._live else "Запустить анализ")
-        self.live_changed.emit(self._live)
-        self.cut_button.setEnabled(self._live)
-        if not self._live:
-            self._hotkey.unregister()
-            self._session = None
-        for widget in (self.streamer_edit, self.preset_box, self.url_edit, self.live_button):
+        self.live_changed.emit(self.live.active)
+        self.live.set_blocked(self._task is not None)
+        for widget in (self.streamer_edit, self.preset_box):
             widget.setEnabled(not self.busy)
         self.export_button.setEnabled(not self.busy and self.info is not None)
-        self.cancel_button.setEnabled(self.busy and not self._cancel.is_set())
+        stopping = self.live.stopping if self.live.active else self._cancel.is_set()
+        self.cancel_button.setEnabled(self.busy and not stopping)
         if not self.busy:
             self.cancel_button.setText("Остановить")
         done = self.output is not None
@@ -221,7 +196,7 @@ class AnalysisPage(Page):
 
     def _sync_rows(self) -> None:
         for row in range(self.table.rowCount()):
-            rating = self.table.cellWidget(row, 4)
+            rating = self.table.cellWidget(row, len(TABLE_COLUMNS) - 1)
             if rating is None:
                 continue
             rating.reload()
@@ -233,7 +208,10 @@ class AnalysisPage(Page):
 
     def stop(self) -> None:
         """Остановка занимает несколько секунд, поэтому нажатие сразу отражается на кнопке."""
-        self._cancel.set()
+        if self.live.active:
+            self.live.stop_all()
+        else:
+            self._cancel.set()
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Останавливаю…")
         self.status.setText("Останавливаю: дописываю начатый клип…")
@@ -315,84 +293,18 @@ class AnalysisPage(Page):
         )
         self._start(workers.Task(job), self._analyzed, self._export_failed)
 
-    def start_live(self) -> None:
-        if self.busy:
-            self.live_info.setText("Сначала остановите текущий анализ.")
-            return
-        channel = parse_channel(self.url_edit.text())
-        if not channel:
-            self.live_info.setText("Это не похоже на ссылку на Twitch-канал.")
-            return
-        current = self.settings.current
-        ffmpeg = find_tool("ffmpeg", current.ffmpeg_dir)
-        ffprobe = find_tool("ffprobe", current.ffmpeg_dir)
-        if not ffmpeg or not ffprobe:
-            self.live_info.setText("FFmpeg не найден. Укажите его папку в настройках.")
-            return
-        if not current.library_root:
-            self.live_info.setText("Сначала выберите папку сохранения в настройках.")
-            return
-        preset = self.presets.get(self.preset_box.currentText())
+    def _live_starting(self) -> None:
         self._cancel.clear()
         self.table.setRowCount(0)
         # Длительность эфира неизвестна: полоса показывает только, что идёт работа.
         self.progress_bar.setRange(0, 100 if self.settings.current.performance_mode else 0)
         self.status.setText("")
-        self.live_info.setText(f"{channel}: проверяю трансляцию…")
 
-        def job():
-            stream = open_stream(channel)
-            session = LiveSession(
-                ffmpeg, ffprobe, channel, current, preset, self.database_path, self._cancel,
-                lambda status: self._progress.live.emit((channel, status)),
-                self._progress.clip.emit,
-            )
-            self._session = session
-            return session.run(stream, ChatReader(channel))
-
-        self._live = True
-        self._session = None
-        self._start(workers.Task(job), self._live_finished, self._live_failed)
-        if self._hotkey.register(int(self.window().winId())):
-            self.cut_info.setText(f"Горячая клавиша: {hotkey.TITLE} (работает и в браузере).")
-        else:
-            self.cut_info.setText(f"{hotkey.TITLE} занята другой программой, нажимайте кнопку.")
-
-    def cut_now(self) -> None:
-        if self._session is None:
-            self.cut_info.setText("Трансляция ещё подключается, нажмите чуть позже.")
-            return
-        self._session.request_manual()
-        # Пользователь может смотреть в браузер: подтверждаем звуком.
-        QApplication.beep()
-        self.cut_info.setText(
-            f"Отмечено. Клип появится в списке через несколько секунд. Клавиша: {hotkey.TITLE}."
-        )
-
-    def _show_live(self, update) -> None:
-        channel, status = update
-        self.live_info.setText(
-            f"{channel}: в эфире · записано {format_time(status.recorded)}, "
-            f"разобрано {format_time(status.analyzed)}\n"
-            f"Звук: {status.audio} · Изображение: {status.video} · Чат: {status.chat}\n"
-            f"Событий: {status.events} · Сохранено клипов: {status.clips}"
-        )
-
-    def _live_finished(self, report) -> None:
-        self._task = None
-        self._live = False
+    def _live_finished(self, summary: str) -> None:
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        head = "Остановлено." if report.stopped_by_user else "Анализ завершён."
-        self.status.setText(f"{head} Сохранено клипов: {report.saved}. {report.message}".strip())
-        self.live_info.setText("Анализ трансляции не запущен.")
+        self.status.setText(summary)
         self._update_buttons()
-
-    def _live_failed(self, message: str) -> None:
-        self._live = False
-        self.progress_bar.setRange(0, 100)
-        self.live_info.setText(message)
-        self._export_failed("")
 
     def _add_row(self, saved: SavedClip) -> None:
         row = self.table.rowCount()
@@ -400,6 +312,7 @@ class AnalysisPage(Page):
         event = saved.clip.event
         values = (
             saved.path.name,
+            saved.path.parent.parent.name,  # Lists/<стример>/<дата>/клип
             f"{format_time(saved.clip.start)} — {format_time(saved.clip.end)}",
             str(event.score),
             ", ".join(REASON_LABELS[name] for name in event.reasons),
@@ -507,5 +420,5 @@ class AnalysisPage(Page):
 
     def shutdown(self) -> None:
         """Прерывает кодирование перед закрытием окна."""
-        self._hotkey.unregister()
+        self.live.shutdown()
         self._cancel.set()

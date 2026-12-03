@@ -125,13 +125,13 @@ class EditorTest(unittest.TestCase):
         )
         self.database.set_feedback(self.clip_id, False)  # отмечено в Lists
         window.navigation.setCurrentRow(1)
-        self.assertIn("✓", window.analysis.table.cellWidget(0, 4).no.text())
+        self.assertIn("✓", window.analysis.table.cellWidget(0, 5).no.text())
         window.navigation.setCurrentRow(2)
         library = window.stack.currentWidget().widget()
         library.table.cellWidget(0, 4).yes.click()
         window.navigation.setCurrentRow(1)
-        self.assertIn("✓", window.analysis.table.cellWidget(0, 4).yes.text())
-        self.assertNotIn("✓", window.analysis.table.cellWidget(0, 4).no.text())
+        self.assertIn("✓", window.analysis.table.cellWidget(0, 5).yes.text())
+        self.assertNotIn("✓", window.analysis.table.cellWidget(0, 5).no.text())
         from PySide6.QtCore import QThreadPool
 
         QThreadPool.globalInstance().waitForDone()

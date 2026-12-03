@@ -7,8 +7,8 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QImage, QPainter, QPixmap
+from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QVBoxLayout, QWidget,
 )
@@ -92,6 +92,23 @@ class Screen(QWidget):
             painter.drawImage(self.rect(), self.image)
 
 
+def space_toggles(widget: QWidget, action) -> QShortcut:
+    """Пробел — пауза и продолжение, на какой бы кнопке или ползунке окна ни был фокус."""
+    shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), widget)
+    shortcut.setAutoRepeat(False)  # удержание не должно мигать паузой
+    shortcut.activated.connect(action)
+    return shortcut
+
+
+def follow_clicks(slider: QSlider, seek) -> None:
+    """Щелчок по шкале и стрелки перематывают сразу; перетаскивание — после отпускания."""
+    def acted(action: int) -> None:
+        if action != QSlider.SliderAction.SliderMove.value:
+            QTimer.singleShot(0, seek)  # значение ползунка обновится после сигнала
+
+    slider.actionTriggered.connect(acted)
+
+
 class Player(QObject):
     """Проигрывает образец в своём потоке по кругу: клип, пауза с баннером, продолжение.
 
@@ -110,6 +127,7 @@ class Player(QObject):
         self.banner_volume = 1.0  # настройка баннера, как в готовом клипе
         self.loop = True
         self.sample_seconds = SAMPLE_SECONDS
+        self.restart_from = None  # (начало, длительность) со второго круга, иначе как первый
         self.width = MAIN_WIDTH
         self.cancel = None
         self._thread = None
@@ -134,6 +152,7 @@ class Player(QObject):
         due = time.monotonic()
         waiting: deque = deque()  # кадры ждут, пока дойдёт очередь их звука
         sounds: list = []
+        seconds, restart_from = self.sample_seconds, self.restart_from
         try:
             output = self.open_audio()
         except AudioError as error:
@@ -182,7 +201,7 @@ class Player(QObject):
                         return
                     play_banner(None)
                     continue
-                length = min(self.sample_seconds, info.duration - begin)
+                length = min(seconds, info.duration - begin)
                 cut = max(round(length * moment * preview.FPS), 1)
                 audio = track(info, begin, length)
                 shown = 0
@@ -201,6 +220,8 @@ class Player(QObject):
                         self.frame.emit(cancel, *waiting.popleft())
                     self.finished.emit(cancel)
                     break
+                if restart_from:  # после паузы круг продолжается с начала отрезка
+                    begin, seconds = restart_from
         except Cancelled:
             pass
         except Exception as error:
@@ -238,6 +259,10 @@ class Preview(QWidget):
         self._playing_banner: QImage | None = None
         self._playing_frame: QImage | None = None
 
+        self._run_plan = (0.0, 0, 0.0, 1)  # начало, кадров; начало и кадров следующих кругов
+        self._shown = 0
+        space_toggles(self, self.toggle)
+
         self.player = Player()
         self.player.frame.connect(self._on_frame)
         self.player.failed.connect(self._on_player_error)
@@ -250,6 +275,7 @@ class Preview(QWidget):
         layout.addWidget(self.choose_button)
         row = QHBoxLayout()
         self.play_button = QPushButton("▶ Играть")
+        self.play_button.setToolTip("Пробел")
         self.play_button.clicked.connect(self.toggle)
         row.addWidget(self.play_button)
         self.time = QSlider(Qt.Orientation.Horizontal)
@@ -257,6 +283,7 @@ class Preview(QWidget):
         self.time.setValue(300)
         self.time.valueChanged.connect(self._time_changed)
         self.time.sliderReleased.connect(self._restart)
+        follow_clicks(self.time, self._restart)
         row.addWidget(self.time, 1)
         layout.addLayout(row)
         self.screen = Screen()
@@ -485,14 +512,23 @@ class Preview(QWidget):
         self._playing_frame, self._playing_banner = None, None
         begin = min(self.position, max(self.info.duration - 1, 0)) if self.info else 0.0
         self.player.sample_seconds = SAMPLE_SECONDS
+        self.player.restart_from = None
         if self.info and self.range:  # играем остаток клипа
             start, length = self.range
             begin = self.position
             if start + length - begin < 1:
                 begin = start
             self.player.sample_seconds = start + length - begin
+            self.player.restart_from = (start, length)
+        if self.info:
+            seconds = min(self.player.sample_seconds, self.info.duration - begin)
+            again, whole = self.player.restart_from or (begin, seconds)
+            whole = min(whole, self.info.duration - again)
+            self._run_plan = (begin, max(round(seconds * preview.FPS), 1),
+                              again, max(round(whole * preview.FPS), 1))
+        self._shown = 0
         self.player.start(ffmpeg, self.info, begin, self.banner_info, self.moment)
-        self.play_button.setText("■ Стоп")
+        self.play_button.setText("■ Пауза")
 
     def _restart(self) -> None:
         if self.playing:
@@ -503,6 +539,8 @@ class Preview(QWidget):
         self.player.stop()
         self.play_button.setText("▶ Играть")
         if was_playing:
+            if self._playing_frame:  # на паузе остаётся тот кадр, на котором остановились
+                self.source = self._playing_frame
             self.redraw()
 
     def _on_frame(self, run, main, advert) -> None:
@@ -510,7 +548,22 @@ class Preview(QWidget):
             return
         self._playing_frame = image_from_rgb(*main) if main else None
         self._playing_banner = image_from_rgb(*advert) if advert else None
+        if main and not advert:  # во время баннера клип стоит
+            self._move_slider()
         self.redraw()
+
+    def _move_slider(self) -> None:
+        """Ставит ползунок туда, где сейчас идёт воспроизведение."""
+        if not self.info or self.time.isSliderDown():
+            return
+        begin, first, again, whole = self._run_plan
+        number = self._shown
+        self._shown += 1
+        if number >= first:
+            begin, number = again, (number - first) % whole
+        start, length = self.range or (0.0, self.info.duration)
+        part = (begin + number / preview.FPS - start) / max(length, 0.1)
+        self.time.setValue(round(min(max(part, 0.0), 1.0) * 1001))
 
     def _on_player_error(self, run, text: str) -> None:
         if run is self.player.cancel:

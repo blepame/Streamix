@@ -184,3 +184,68 @@ class PreviewTest(unittest.TestCase):
             output.write(bytes(6400), threading.Event(), 4)
         output.close()
         self.assertTrue(0.6 < time.time() - started < 1.6, time.time() - started)
+
+    def test_slider_follows_playback_and_space_pauses(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton, QStackedWidget, QVBoxLayout, QWidget
+
+        from streamix.ui.preview import Preview
+        from streamix.ui.viewer import ClipViewer
+
+        settings = SettingsManager(self.folder / "keys.json")
+        settings.update(preview_volume=0)
+
+        def wait(condition, limit=30):
+            started = time.time()
+            while not condition():
+                self.assertLess(time.time() - started, limit)
+                self.app.processEvents()
+                time.sleep(0.01)
+
+        def space(window):
+            window.activateWindow()
+            self.app.processEvents()
+            QTest.keyClick(self.app.focusWidget() or window, Qt.Key.Key_Space)
+
+        # Как страница Presets: предпросмотр в одной из вкладок, фокус на посторонней кнопке.
+        window = QWidget()
+        layout = QVBoxLayout(window)
+        other = QPushButton("другая")
+        layout.addWidget(other)
+        pages = QStackedWidget()
+        widget = Preview(settings)
+        pages.addWidget(widget)
+        pages.addWidget(QWidget())
+        layout.addWidget(pages)
+        window.show()
+        self.addCleanup(window.close)
+        self.addCleanup(widget.stop)
+        widget.load(self.main.path, (0.0, 3.0))
+        wait(lambda: widget.source is not None and not widget.busy)
+        other.setFocus()
+        space(window)
+        self.assertTrue(widget.playing)
+        wait(lambda: widget.time.value() > 300)
+        space(window)
+        self.assertFalse(widget.playing)
+        paused = widget.time.value()
+        self.assertGreater(paused, 300)  # ползунок остаётся на месте паузы
+        space(window)
+        wait(lambda: widget.time.value() > paused)
+        wait(lambda: widget.time.value() < paused)  # следующий круг идёт с начала отрезка
+        wait(lambda: widget.time.value() < 200)
+        space(window)
+        pages.setCurrentIndex(1)  # на другой вкладке пробел предпросмотр не запускает
+        space(window)
+        self.assertFalse(widget.playing)
+
+        viewer = ClipViewer(settings, self.main.path)
+        viewer.show()
+        self.addCleanup(viewer.reject)
+        wait(lambda: viewer.position.value() > 5)
+        space(viewer)
+        self.assertIsNone(viewer.player.cancel)
+        stopped = viewer.position.value()
+        space(viewer)
+        wait(lambda: viewer.position.value() > stopped)

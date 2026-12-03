@@ -99,17 +99,18 @@ class MainWindow(QMainWindow):
         self.navigation.setCurrentRow(self._index(self.analysis))
         self.analysis.choose_file()
 
-    def _start_live(self, url: str) -> None:
+    def _start_live(self, urls: list) -> None:
         self.navigation.setCurrentRow(self._index(self.analysis))
         if not self.analysis.busy:
-            self.analysis.url_edit.setText(url)
-        self.analysis.start_live()
+            self.analysis.live.streams.set_urls(urls)
+        self.analysis.live.start()
 
     def closeEvent(self, event) -> None:
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.analysis.shutdown()
         self.presets_page.shutdown()
         self.settings_page.shutdown()
+        self.analysis.live.wait()
         QThreadPool.globalInstance().waitForDone(60000)
         geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
         try:

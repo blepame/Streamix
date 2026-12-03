@@ -115,18 +115,23 @@ class MainWindowTest(unittest.TestCase):
             presets.set_banner_file("")
             self.assertFalse(SettingsManager(settings.path).current.banner_enabled)
 
-            # Пока идёт анализ трансляции, обе кнопки запуска заблокированы.
-            window.dashboard.url_edit.setText("twitch.tv/some_name")
+            # Пока идёт анализ, запуск заблокирован на обеих страницах.
             analysis, dashboard = window.analysis, window.dashboard
-            analysis._live, analysis._task = True, object()
+            dashboard.streams.set_urls(["twitch.tv/some_name"])
+            analysis._task = object()
             analysis._update_buttons()
-            dashboard.url_edit.setText("twitch.tv/other_name")  # новый текст не разблокирует
-            for button in (analysis.live_button, dashboard.start_button):
-                self.assertEqual((button.text(), button.isEnabled()), ("Идёт анализ…", False))
-            analysis._live, analysis._task = False, None
+            self.assertFalse(analysis.live.start_button.isEnabled())
+            self.assertFalse(analysis.live.streams.add_button.isEnabled())
+            analysis._task = None
             analysis._update_buttons()
-            for button in (analysis.live_button, dashboard.start_button):
-                self.assertEqual((button.text(), button.isEnabled()), ("Запустить анализ", True))
+            dashboard.set_live(True)
+            dashboard.streams.rows[0].edit.setText("twitch.tv/other_name")  # не разблокирует
+            self.assertEqual(
+                (dashboard.start_button.text(), dashboard.start_button.isEnabled()),
+                ("Идёт анализ…", False),
+            )
+            dashboard.set_live(False)
+            self.assertTrue(dashboard.start_button.isEnabled())
 
             window.close()
             self.assertEqual(SettingsManager(settings.path).current.pre_roll_seconds, 9)

@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -49,6 +50,7 @@ MANUAL_TAIL = 2       # столько секунд после нажатия п
 TRIM_MARGIN = 10      # запас исходника по краям: в редакторе клип можно удлинить
 SOURCES_DIR = ".sources"
 BURST_CLIPS = 3         # столько клипов можно сохранить подряд
+RENDER_SLOTS = 2        # столько клипов кодируется одновременно, когда эфиров несколько
 REPEAT_GAP = 5          # пик ближе к прошлому клипу — тот же момент
 
 
@@ -199,6 +201,7 @@ class LiveSession:
         self, ffmpeg: str, ffprobe: str, channel: str, settings: Settings, preset: Preset,
         database_path: Path, cancel: threading.Event,
         on_status: Callable[[LiveStatus], None], on_clip: Callable[[SavedClip], None],
+        render_slots: AbstractContextManager | None = None,  # общая очередь нарезки
     ):
         self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
         self.channel = safe_name(channel)
@@ -207,6 +210,7 @@ class LiveSession:
         self.database_path = database_path
         self.cancel = cancel
         self.on_status, self.on_clip = on_status, on_clip
+        self.render_slots = render_slots or nullcontext()
         self.history = History()
         self.history.mode = settings.scoring_mode
         self._chat = None
@@ -403,8 +407,9 @@ class LiveSession:
             )
             offset = max(start - needed[0].start, 0.0)
             length = min(end - start, info.duration - offset)
-            export_clip(self.ffmpeg, self.ffprobe, info, offset, length, target,
-                        self.preset, current.encoder, banner=self._banner)
+            with self.render_slots:
+                export_clip(self.ffmpeg, self.ffprobe, info, offset, length, target,
+                            self.preset, current.encoder, banner=self._banner)
             total = length + (self._banner.info.duration if self._banner else 0)
             source = self._keep_source(joined, target.stem)
             clip_id = database.add_clip(NewClip(
