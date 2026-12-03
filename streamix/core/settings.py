@@ -55,6 +55,7 @@ class Settings:
     scoring_mode: str = "classic"  # classic или new (проверяемая формула)
     per_streamer: bool = False  # экспериментально: своя подстройка по оценкам у каждого стримера
     local_streamer: str = "Local"
+    speech_text: bool = False  # бета: расшифровка речи клипов
     save_links: bool = False  # запоминать ссылки на эфиры между запусками
     saved_links: str = ""     # по одной в строке; пусто, пока save_links выключено
     check_updates: bool = True  # спрашивать GitHub о новой версии при запуске

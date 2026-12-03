@@ -52,6 +52,9 @@ MIGRATIONS = (
     ALTER TABLE clips ADD COLUMN metrics TEXT;
     ALTER TABLE clips ADD COLUMN chat TEXT;
     """,
+    """
+    ALTER TABLE clips ADD COLUMN transcript TEXT;
+    """,
 )
 
 
@@ -209,7 +212,7 @@ class Database:
         with self._connection:
             self._connection.execute(
                 """UPDATE clips SET duration = ?, size_bytes = ?, preset_name = ?,
-                       preset_json = ?, banner_info = ?,
+                       preset_json = ?, banner_info = ?, transcript = NULL,
                        thumbnail_path = COALESCE(?, thumbnail_path),
                        source_start = COALESCE(?, source_start),
                        source_duration = COALESCE(?, source_duration) WHERE id = ?""",
@@ -222,9 +225,22 @@ class Database:
         """Все клипы для отчёта, включая те, чьи файлы уже удалены."""
         return self._connection.execute(
             """SELECT streamers.name AS streamer, created_at, score, duration, liked, reasons,
-                   features, metrics, chat FROM clips JOIN streamers ON streamers.id = streamer_id
+                   features, metrics, chat, transcript FROM clips JOIN streamers ON streamers.id = streamer_id
                ORDER BY clips.id"""
         ).fetchall()
+
+    def pending_transcripts(self) -> list[sqlite3.Row]:
+        """Клипы без расшифровки, сначала новые. Пустая расшифровка значит «речи нет»."""
+        return self._connection.execute(
+            """SELECT id, file_path, banner_info, source_path, source_start, source_duration
+               FROM clips WHERE transcript IS NULL ORDER BY id DESC"""
+        ).fetchall()
+
+    def set_transcript(self, clip_id: int, text: str) -> None:
+        with self._connection:
+            self._connection.execute(
+                "UPDATE clips SET transcript = ? WHERE id = ?", (text, clip_id)
+            )
 
     def clip_files(self) -> list[sqlite3.Row]:
         return self._connection.execute("SELECT id, file_path, size_bytes FROM clips").fetchall()

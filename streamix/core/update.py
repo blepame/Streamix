@@ -62,7 +62,7 @@ def installed() -> bool:
     )
 
 
-def _open(url: str):
+def open_url(url: str):
     request = urllib.request.Request(url, headers={"User-Agent": "Streamix-updater"})
     # Сертификат проверяет сама Windows, как в браузере: она докачивает недостающие корневые
     # сертификаты и знает добавленные антивирусом, а проверка Python этого не умеет.
@@ -80,7 +80,7 @@ CERTIFICATE_MESSAGE = (
 )
 
 
-def latest_release(opener: Callable = _open) -> Release:
+def latest_release(opener: Callable = open_url) -> Release:
     try:
         with opener(LATEST_URL) as response:
             data = json.loads(response.read(4 * 1024 ** 2))
@@ -109,7 +109,7 @@ def download_folder() -> Path:
 
 def download(
     release: Release, folder: Path, cancel: threading.Event,
-    on_progress: Callable[[float], None] | None = None, opener: Callable = _open,
+    on_progress: Callable[[float], None] | None = None, opener: Callable = open_url,
 ) -> Path | None:
     """Путь к проверенному установщику; None, если отменили."""
     target = folder / f"StreamixSetup-{release.version}.exe"

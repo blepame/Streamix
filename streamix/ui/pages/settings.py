@@ -101,6 +101,15 @@ class SettingsPage(Page):
         self.save_links = QCheckBox("Запоминать вставленные ссылки на стримы")
         self.save_links.setToolTip("Ссылки появятся снова при следующем запуске программы.")
         form.addRow("Сохранение ссылок", self.save_links)
+        self.speech_text = QCheckBox("Расшифровывать речь клипов (бета, скачает модель ≈ 490 МБ)")
+        self.speech_text.setToolTip(
+            "Модель Whisper работает на этом компьютере, звук никуда не отправляется. "
+            "Текст попадает в отчёт для разработчика, в нём могут быть имена из речи. "
+            "На отбор клипов пока не влияет."
+        )
+        form.addRow("Речь", self.speech_text)
+        self.speech_status = label("", "muted")
+        form.addRow("", self.speech_status)
         self.body.addWidget(frame)
 
         self.status = label("Изменения сохраняются автоматически.", "muted")
@@ -153,7 +162,7 @@ class SettingsPage(Page):
         self.encoder_box.currentIndexChanged.connect(self._changed)
         self.scoring_box.currentIndexChanged.connect(self._changed)
         for check in (self.keep_sources, self.require_evidence, self.per_streamer,
-                      self.save_links):
+                      self.save_links, self.speech_text):
             check.toggled.connect(self._changed)
         for edit in (self.library_edit, self.ffmpeg_edit):
             edit.editingFinished.connect(self._changed)
@@ -211,6 +220,7 @@ class SettingsPage(Page):
         self.require_evidence.setChecked(current.require_evidence)
         self.per_streamer.setChecked(current.per_streamer)
         self.save_links.setChecked(current.save_links)
+        self.speech_text.setChecked(current.speech_text)
         for key, box in self.numbers.items():
             box.setValue(getattr(current, key))
         self.encoder_box.setCurrentIndex(self.encoder_box.findData(current.encoder))
@@ -243,6 +253,7 @@ class SettingsPage(Page):
                 require_evidence=self.require_evidence.isChecked(),
                 per_streamer=self.per_streamer.isChecked(),
                 save_links=self.save_links.isChecked(),
+                speech_text=self.speech_text.isChecked(),
                 **{key: box.value() for key, box in self.numbers.items()},
             )
         except OSError as error:
