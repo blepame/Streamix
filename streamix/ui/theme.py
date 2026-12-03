@@ -102,6 +102,11 @@ QListWidget#nav::item {{ padding: 10px 14px; border-radius: 2px; margin-bottom: 
 QListWidget#nav::item:selected {{ background: {t.accent}; color: {t.on_accent}; }}
 QListWidget#nav::item:hover:!selected {{ border: 1px solid {t.muted}; }}
 QWidget#navIndicator {{ background: {indicator}; }}
+QWidget#versionBox {{ background: {t.sidebar}; }}
+QLabel#versionText {{ color: {sidebar_text}; font-weight: 600; }}
+QLabel#versionState {{ color: {sidebar_text}; font-size: 9pt; }}
+QPushButton#update {{ background: {t.second}; border-color: {t.second}; color: {t.on_second}; }}
+QPushButton#update:hover {{ border-color: {sidebar_text}; }}
 QPushButton {{ background: {t.button}; color: {t.text}; border: 1px solid {t.button};
     border-radius: 2px; padding: 6px 15px; }}
 QPushButton:hover {{ border-color: {t.accent}; }}

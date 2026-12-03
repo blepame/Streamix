@@ -24,6 +24,7 @@ class ThemeTest(unittest.TestCase):
             for background in (t.window, t.surface):
                 self.assertGreaterEqual(contrast(t.muted, background), 3.5, (name, background))
             self.assertGreaterEqual(contrast(t.on_accent, t.accent), 3.5, name)
+            self.assertGreaterEqual(contrast(t.on_second, t.second), 3.5, name)
 
     def test_every_theme_has_visible_arrows(self):
         from PySide6.QtGui import QImage

@@ -10,6 +10,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from streamix.core import update
 from streamix.core.constants import APP_NAME
 from streamix.core.database import Database
 from streamix.core.logging_setup import setup_logging
@@ -32,6 +33,9 @@ def run() -> int:
     if sys.platform == "win32":
         # Без своего идентификатора на панели задач остаётся значок Python.
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Streamix.App")
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # Пока объект жив, установщик обновления ждёт и не трогает файлы программы.
+        ctypes.windll.kernel32.CreateMutexW(None, False, update.MUTEX_NAME)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(QIcon(str(ICON_PATH)))
@@ -63,6 +67,8 @@ def run() -> int:
     window.show()
     guide = StartupGuide(window, settings)
     QTimer.singleShot(0, guide.start)  # после того как окно появится на экране
+    if settings.current.check_updates:
+        QTimer.singleShot(3000, window.updater.check)
     try:
         return app.exec()
     finally:

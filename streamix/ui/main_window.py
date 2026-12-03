@@ -4,7 +4,7 @@ import logging
 
 from PySide6.QtCore import QByteArray, QSize, QThreadPool
 from PySide6.QtWidgets import (
-    QHBoxLayout, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QWidget,
+    QHBoxLayout, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from streamix.clips.presets import PresetManager
@@ -17,6 +17,8 @@ from streamix.ui.pages.presets import PresetsPage
 from streamix.ui.pages.dashboard import DashboardPage
 from streamix.ui.pages.library import LibraryPage
 from streamix.ui.pages.settings import SettingsPage
+from streamix.ui.updater import Updater
+from streamix.ui.version_box import VersionBox
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +54,6 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         self.navigation = QListWidget()
         self.navigation.setObjectName("nav")
-        self.navigation.setFixedWidth(200)
         self.stack = QStackedWidget()
         for title, page in pages:
             self.navigation.addItem(title)
@@ -63,7 +64,18 @@ class MainWindow(QMainWindow):
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidget(page)
             self.stack.addWidget(scroll)
-        layout.addWidget(self.navigation)
+        self.updater = Updater(self, lambda: self.analysis.busy or self.library_page.busy)
+        self.version_box = VersionBox(self.updater.can_install)
+        if not settings.current.check_updates:
+            self.version_box.show_state("off")
+        sidebar = QWidget()
+        sidebar.setFixedWidth(200)
+        column = QVBoxLayout(sidebar)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.navigation, 1)
+        column.addWidget(self.version_box)
+        layout.addWidget(sidebar)
         layout.addWidget(self.stack, 1)
         self.setCentralWidget(central)
 
@@ -82,6 +94,10 @@ class MainWindow(QMainWindow):
         self.analysis.clip_added.connect(self.library_page.schedule_refresh)
         self.analysis.clip_added.connect(self._refresh_dashboard)
         self.navigation.setCurrentRow(0)
+        self.updater.status.connect(self.version_box.show_state)
+        self.version_box.update_requested.connect(self.updater.update_now)
+        self.settings_page.check_updates.connect(lambda: self.updater.check(manual=True))
+        self.updater.message.connect(self.settings_page.update_status.setText)
 
         if settings.current.window_geometry:
             geometry = QByteArray.fromBase64(settings.current.window_geometry.encode("ascii", "ignore"))
@@ -128,6 +144,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
+        self.updater.shutdown()
         self.analysis.shutdown()
         self.presets_page.shutdown()
         self.settings_page.shutdown()
