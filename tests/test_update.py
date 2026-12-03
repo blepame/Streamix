@@ -74,7 +74,7 @@ class UpdateTest(unittest.TestCase):
         import truststore
 
         with mock.patch("urllib.request.urlopen") as urlopen:
-            update._open(update.LATEST_URL)
+            update.open_url(update.LATEST_URL)
         context = urlopen.call_args.kwargs["context"]
         self.assertIsInstance(context, truststore.SSLContext)
         self.assertEqual((context.verify_mode, context.check_hostname), (ssl.CERT_REQUIRED, True))

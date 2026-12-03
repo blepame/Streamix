@@ -17,6 +17,7 @@ from streamix.ui.pages.presets import PresetsPage
 from streamix.ui.pages.dashboard import DashboardPage
 from streamix.ui.pages.library import LibraryPage
 from streamix.ui.pages.settings import SettingsPage
+from streamix.ui.speech import SpeechService
 from streamix.ui.updater import Updater
 from streamix.ui.version_box import VersionBox
 
@@ -91,6 +92,12 @@ class MainWindow(QMainWindow):
         self.dashboard.stop_analysis.connect(self.analysis.stop)
         self._link_streams(self.dashboard.streams, self.analysis.live.streams)
         self._restore_links()
+        self.speech = SpeechService(database.path, settings)
+        self.speech.status.connect(self.settings_page.speech_status.setText)
+        self.speech.transcribed.connect(self.library_page.schedule_refresh)
+        self.settings_page.speech_text.toggled.connect(self.speech.set_enabled)
+        if settings.current.speech_text:
+            self.speech.set_enabled(True)
         # Списки обновляются сразу, а не только при переходе на вкладку.
         self.analysis.clip_added.connect(self.library_page.schedule_refresh)
         self.analysis.clip_added.connect(self._refresh_dashboard)
@@ -172,6 +179,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.updater.shutdown()
+        self.speech.shutdown()
         self.analysis.shutdown()
         self.presets_page.shutdown()
         self.settings_page.shutdown()

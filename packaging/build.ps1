@@ -14,6 +14,8 @@ if (-not (Test-Path (Join-Path $root "models\yamnet.tflite"))) {
     --add-data "$(Join-Path $root 'models\yamnet.tflite');models" `
     --collect-all streamlink `
     --collect-all ai_edge_litert `
+    --collect-data faster_whisper `
+    --collect-binaries ctranslate2 `
     --distpath (Join-Path $root "dist") `
     --workpath (Join-Path $root "build") `
     --specpath (Join-Path $root "build") `

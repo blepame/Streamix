@@ -55,6 +55,26 @@ def _checks(folder: Path):
 
     yield "analysis and export", clip
 
+    def speech():
+        import os
+
+        import numpy as np
+        from faster_whisper.vad import get_vad_model
+
+        from streamix.analysis.speech import Transcriber
+
+        get_vad_model()  # файл из пакета и onnxruntime
+        import ctranslate2
+
+        # Саму модель сборка не содержит; проверяется, если указана папка с ней.
+        model = os.environ.get("STREAMIX_SPEECH_MODEL")
+        if not model:
+            return f"libraries, ctranslate2 {ctranslate2.__version__}"
+        text = Transcriber(Path(model)).text(np.zeros(16000 * 3, dtype=np.float32))
+        return f"model works, silence -> {text!r}"
+
+    yield "speech recognition", speech
+
     def twitch():
         from streamix.sources.twitch import TwitchError, open_stream
 

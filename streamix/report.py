@@ -1,6 +1,7 @@
 """Отчёт для разбора ошибок отбора: оценки, сигналы и журнал без личных данных.
 
 Видео, названия файлов, пути, ники стримеров и имя пользователя в отчёт не попадают.
+Если включена расшифровка речи, в отчёт попадает текст: в нём могут остаться имена.
 """
 
 import json
@@ -20,6 +21,7 @@ _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 SETTING_NAMES = (
     "interest_threshold", "clip_min_seconds", "clip_max_seconds", "pre_roll_seconds",
     "post_roll_seconds", "encoder", "require_evidence", "scoring_mode",
+    "per_streamer", "speech_text",
 )
 
 
@@ -51,8 +53,12 @@ def build_report(
         })
         if include_chat:
             clips[-1]["chat"] = json.loads(row["chat"] or "[]")
+        if settings.speech_text and row["transcript"] is not None:
+            clips[-1]["transcript"] = row["transcript"]
     names = [*numbers, user_name or Path.home().name]
-    for clip in clips:  # в сообщениях чата тоже могут быть ссылки и имена
+    for clip in clips:  # в сообщениях чата и в речи тоже могут быть ссылки и имена
+        if "transcript" in clip:
+            clip["transcript"] = scrub(clip["transcript"], names)
         clip_chat = [[moment, scrub(text, names)] for moment, text in clip.get("chat", [])]
         if include_chat:
             clip["chat"] = clip_chat

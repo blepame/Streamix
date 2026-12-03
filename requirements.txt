@@ -3,3 +3,4 @@ numpy>=2,<3
 ai-edge-litert==2.4.1
 streamlink>=8,<9
 truststore>=0.10,<1
+faster-whisper>=1.2,<2

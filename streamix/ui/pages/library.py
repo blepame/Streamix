@@ -46,6 +46,14 @@ def _why(clip) -> str:
     return "\nВыбран за: " + ", ".join(reasons) if reasons else ""
 
 
+def _said(clip, limit: int = 90) -> str:
+    """Начало расшифровки речи, если она есть."""
+    text = clip["transcript"] or ""
+    if not text:
+        return ""
+    return "\nРечь: " + (text if len(text) <= limit else text[:limit].rstrip() + "…")
+
+
 class LibraryPage(Page):
     def __init__(self, database: Database, settings: SettingsManager, presets: PresetManager):
         super().__init__("Список клипов")
@@ -222,13 +230,13 @@ class LibraryPage(Page):
         self.table.setRowCount(len(clips))
         for row, clip in enumerate(clips):
             values = (
-                f"{clip['title']}\n{clip['streamer']} · {clip['stream_date']}{_why(clip)}",
+                f"{clip['title']}\n{clip['streamer']} · {clip['stream_date']}{_why(clip)}{_said(clip)}",
                 f"{CATEGORY_LABELS[clip['category']]}\n{clip['score']}",
                 f"{clip['duration']:.0f} с", format_size(clip["size_bytes"]),
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(clip["file_path"] if column == 0 else value)
+                item.setToolTip(clip["file_path"] + _said(clip, 2000) if column == 0 else value)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, clip["id"])
                     if clip["thumbnail_path"]:
@@ -237,6 +245,8 @@ class LibraryPage(Page):
             rating = Rating(self.database, clip["id"])
             rating.saved.connect(self._summary)
             self.table.setCellWidget(row, RATING_COLUMN, rating)
+            if clip["transcript"]:
+                self.table.setRowHeight(row, 92)  # четвёртая строка с речью
         for row, clip in enumerate(clips):
             if clip["id"] == selected:
                 self.table.selectRow(row)
