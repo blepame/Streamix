@@ -54,6 +54,7 @@ class Settings:
     require_evidence: bool = True  # клип только при смехе, крике или реакции чата
     scoring_mode: str = "classic"  # classic или new (проверяемая формула)
     local_streamer: str = "Local"
+    check_updates: bool = True  # спрашивать GitHub о новой версии при запуске
 
     def normalized(self) -> "Settings":
         """Копия с исправленными типами и значениями вне диапазона."""

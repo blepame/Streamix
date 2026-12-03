@@ -1,12 +1,14 @@
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QPushButton, QSpinBox,
 )
 
+from streamix import __version__
+from streamix.core import update
 from streamix.core.constants import LISTS_DIR_NAME
 from streamix.core.database import Database
 from streamix.core.environment import find_in
@@ -34,6 +36,8 @@ NUMBER_FIELDS = (
 
 
 class SettingsPage(Page):
+    check_updates = Signal()  # нажата кнопка «Проверить обновления»
+
     def __init__(self, settings: SettingsManager, database: Database, is_busy):
         super().__init__("Налаштунки")
         self.settings = settings
@@ -55,6 +59,7 @@ class SettingsPage(Page):
         self.performance_box.toggled.connect(self._change_performance)
         look_form.addRow("Производительный режим", self.performance_box)
         self.body.addWidget(look)
+        self._add_updates()
 
         frame, layout = card()
         form = QFormLayout()
@@ -96,6 +101,35 @@ class SettingsPage(Page):
         self._loading = False
         self.load()
         self._connect_autosave()
+
+    def _add_updates(self) -> None:
+        frame, layout = card()
+        layout.addWidget(label(f"Обновления · установлена версия {__version__}"))
+        row = QHBoxLayout()
+        self.update_box = QCheckBox("Проверять при запуске")
+        self.update_box.setChecked(self.settings.current.check_updates)
+        self.update_box.toggled.connect(self._change_updates)
+        row.addWidget(self.update_box)
+        self.update_button = QPushButton("Проверить обновления")
+        self.update_button.clicked.connect(self.check_updates)
+        row.addWidget(self.update_button)
+        row.addStretch()
+        layout.addLayout(row)
+        self.update_status = label("", "muted")
+        layout.addWidget(self.update_status)
+        if not update.installed():
+            self.update_box.setEnabled(False)
+            self.update_button.setEnabled(False)
+            self.update_status.setText(
+                "Обновление из программы работает только после установки через StreamixSetup.exe."
+            )
+        self.body.addWidget(frame)
+
+    def _change_updates(self, on: bool) -> None:
+        try:
+            self.settings.update(check_updates=on)
+        except OSError:
+            log.exception("Не удалось запомнить проверку обновлений")
 
     def _connect_autosave(self) -> None:
         # Короткая задержка объединяет серию щелчков по стрелкам в одно сохранение.
