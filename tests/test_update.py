@@ -5,10 +5,12 @@ import importlib.util
 import io
 import json
 import os
+import ssl
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -56,6 +58,26 @@ class UpdateTest(unittest.TestCase):
 
         with self.assertRaises(update.UpdateError):
             update.latest_release(offline)
+
+    def test_certificate_error_is_named(self):
+        def untrusted(url):
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer"))
+
+        for call in (
+            lambda: update.latest_release(untrusted),
+            lambda: update.download(self.release, self.folder, threading.Event(), opener=untrusted),
+        ):
+            with self.assertRaisesRegex(update.UpdateError, "сертификат"):
+                call()
+
+    def test_windows_checks_the_certificate(self):
+        import truststore
+
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            update._open(update.LATEST_URL)
+        context = urlopen.call_args.kwargs["context"]
+        self.assertIsInstance(context, truststore.SSLContext)
+        self.assertEqual((context.verify_mode, context.check_hostname), (ssl.CERT_REQUIRED, True))
 
     def test_download_is_verified(self):
         parts = []
