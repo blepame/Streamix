@@ -72,6 +72,27 @@ def _predict(x: np.ndarray, weights: np.ndarray) -> np.ndarray:
     return 1 / (1 + np.exp(-np.clip(x @ weights, -30, 30)))
 
 
+def load_calibrator(database, streamer: str, per_streamer: bool) -> "Calibrator":
+    """Своя подстройка стримера, если она включена и уже работает, иначе общая."""
+    if per_streamer:
+        own = Calibrator(database.answers(streamer))
+        if own.weights is not None:
+            return own
+    return Calibrator(database.answers())
+
+
+def describe(database, streamer: str = "") -> str:
+    """Что сейчас действует; streamer задают, только когда включены отдельные настройки."""
+    shared = Calibrator(database.answers()).state
+    if not streamer:
+        return shared
+    own = Calibrator(database.answers(streamer))
+    if own.weights is not None:
+        return f"{streamer}, своя настройка. {own.state}"
+    progress = own.state.replace(", оценка не меняется", "")
+    return f"{streamer}, своей настройки пока нет. {progress} Действует общая. {shared}"
+
+
 class Calibrator:
     """Без обученных весов возвращает события без изменений."""
 

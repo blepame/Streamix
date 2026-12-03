@@ -244,9 +244,13 @@ class Database:
             return None, ()
         return bool(row["liked"]), tuple(json.loads(row["reasons"] or "[]"))
 
-    def answers(self) -> list[Answer]:
+    def answers(self, streamer: str = "") -> list[Answer]:
+        """Все ответы или только по клипам одного стримера."""
         rows = self._connection.execute(
-            "SELECT features, liked, reasons FROM clips WHERE liked IS NOT NULL ORDER BY id"
+            """SELECT features, liked, reasons FROM clips
+               JOIN streamers ON streamers.id = clips.streamer_id
+               WHERE liked IS NOT NULL AND (? = '' OR streamers.name = ?) ORDER BY clips.id""",
+            (streamer, streamer),
         )
         return [
             Answer(json.loads(row["features"] or "{}"), bool(row["liked"]),

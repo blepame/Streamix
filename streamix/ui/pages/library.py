@@ -29,7 +29,7 @@ from streamix.media.probe import probe
 from streamix.report import build_report
 from streamix.ui import workers
 from streamix.ui.editor import ClipEditor, unavailable_reason
-from streamix.detection.calibration import REASONS, Calibrator
+from streamix.detection.calibration import REASONS, describe
 from streamix.ui.feedback import Rating
 from streamix.ui.pages.common import Page, label
 from streamix.ui.viewer import ClipViewer
@@ -99,7 +99,7 @@ class LibraryPage(Page):
         self.tree = QTreeWidget()
         self.tree.setHeaderLabel("Папки")
         self.tree.setFixedWidth(190)
-        self.tree.currentItemChanged.connect(lambda *_: self._fill())
+        self.tree.currentItemChanged.connect(lambda *_: (self._summary(), self._fill()))
         columns.addWidget(self.tree)
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
@@ -145,7 +145,11 @@ class LibraryPage(Page):
 
     def _summary(self) -> None:
         answers = self.database.answers()
-        text = Calibrator(answers).state
+        per_streamer = self.settings.current.per_streamer
+        streamer = self._folder()[0] if per_streamer else ""
+        text = describe(self.database, streamer)
+        if per_streamer and not streamer:
+            text += " Включены отдельные настройки: выберите папку стримера, чтобы увидеть его."
         old = sum(not a.features for a in answers)
         if old:
             text += f" Ответы по старым клипам без сохранённых сигналов ({old}) в обучении не участвуют."

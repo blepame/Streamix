@@ -2,7 +2,7 @@
 
 import logging
 
-from PySide6.QtCore import QByteArray, QSize, QThreadPool
+from PySide6.QtCore import QByteArray, QSize, QThreadPool, QTimer
 from PySide6.QtWidgets import (
     QHBoxLayout, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
@@ -90,6 +90,7 @@ class MainWindow(QMainWindow):
         self.analysis.stop_state.connect(self.dashboard.set_stop_state)
         self.dashboard.stop_analysis.connect(self.analysis.stop)
         self._link_streams(self.dashboard.streams, self.analysis.live.streams)
+        self._restore_links()
         # Списки обновляются сразу, а не только при переходе на вкладку.
         self.analysis.clip_added.connect(self.library_page.schedule_refresh)
         self.analysis.clip_added.connect(self._refresh_dashboard)
@@ -102,6 +103,32 @@ class MainWindow(QMainWindow):
         if settings.current.window_geometry:
             geometry = QByteArray.fromBase64(settings.current.window_geometry.encode("ascii", "ignore"))
             self.restoreGeometry(geometry)
+
+    def _restore_links(self) -> None:
+        """Возвращает сохранённые ссылки и дальше запоминает изменения, если это включено."""
+        current = self.settings.current
+        if current.save_links and current.saved_links:
+            self.dashboard.streams.set_urls(current.saved_links.splitlines())
+        # Задержка объединяет набор по буквам; она длиннее задержки сохранения настроек,
+        # поэтому после щелчка по галочке здесь уже видно новое значение.
+        self._links_timer = QTimer(self)
+        self._links_timer.setSingleShot(True)
+        self._links_timer.setInterval(800)
+        self._links_timer.timeout.connect(self._save_links)
+        self.dashboard.streams.changed.connect(self._links_timer.start)
+        self.settings_page.save_links.toggled.connect(lambda _: self._links_timer.start())
+
+    def _save_links(self) -> None:
+        self._links_timer.stop()
+        urls = (url.strip() for url in self.dashboard.streams.urls())
+        # Выключенное сохранение стирает и то, что было запомнено раньше.
+        links = "\n".join(filter(None, urls)) if self.settings.current.save_links else ""
+        if links == self.settings.current.saved_links:
+            return
+        try:
+            self.settings.update(saved_links=links)
+        except OSError:
+            log.exception("Не удалось сохранить ссылки")
 
     def _refresh_dashboard(self) -> None:
         if self.dashboard.isVisible():
@@ -148,6 +175,7 @@ class MainWindow(QMainWindow):
         self.analysis.shutdown()
         self.presets_page.shutdown()
         self.settings_page.shutdown()
+        self._save_links()
         self.analysis.live.wait()
         QThreadPool.globalInstance().waitForDone(60000)
         geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")

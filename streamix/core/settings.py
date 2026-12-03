@@ -53,7 +53,10 @@ class Settings:
     performance_mode: bool = False  # без анимаций, для слабых компьютеров
     require_evidence: bool = True  # клип только при смехе, крике или реакции чата
     scoring_mode: str = "classic"  # classic или new (проверяемая формула)
+    per_streamer: bool = False  # экспериментально: своя подстройка по оценкам у каждого стримера
     local_streamer: str = "Local"
+    save_links: bool = False  # запоминать ссылки на эфиры между запусками
+    saved_links: str = ""     # по одной в строке; пусто, пока save_links выключено
     check_updates: bool = True  # спрашивать GitHub о новой версии при запуске
 
     def normalized(self) -> "Settings":
