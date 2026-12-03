@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,8 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+import truststore
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +64,20 @@ def installed() -> bool:
 
 def _open(url: str):
     request = urllib.request.Request(url, headers={"User-Agent": "Streamix-updater"})
-    return urllib.request.urlopen(request, timeout=20)
+    # Сертификат проверяет сама Windows, как в браузере: она докачивает недостающие корневые
+    # сертификаты и знает добавленные антивирусом, а проверка Python этого не умеет.
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return urllib.request.urlopen(request, timeout=20, context=context)
+
+
+def _certificate_failed(error: Exception) -> bool:
+    return isinstance(getattr(error, "reason", error), ssl.SSLCertVerificationError)
+
+
+CERTIFICATE_MESSAGE = (
+    "Windows не доверяет сертификату GitHub. Проверьте дату на компьютере и проверку "
+    "HTTPS в антивирусе."
+)
 
 
 def latest_release(opener: Callable = _open) -> Release:
@@ -78,6 +94,8 @@ def latest_release(opener: Callable = _open) -> Release:
         raise UpdateError("В последнем релизе нет установщика.") from None
     except (OSError, ValueError, KeyError, TypeError) as error:
         log.warning("Проверка обновлений: %s", error)
+        if _certificate_failed(error):
+            raise UpdateError(CERTIFICATE_MESSAGE) from error
         raise UpdateError("Не удалось проверить обновления. Проверьте интернет.") from error
     if not release.url.startswith(DOWNLOAD_PREFIX) or kind != "sha256" or len(digest) != 64 \
             or not 0 < release.size <= MAX_BYTES or not parse_version(release.version):
@@ -118,6 +136,8 @@ def download(
         return target
     except OSError as error:
         log.warning("Скачивание обновления: %s", error)
+        if _certificate_failed(error):
+            raise UpdateError(CERTIFICATE_MESSAGE) from error
         raise UpdateError(f"Не удалось скачать обновление: {error}") from error
     finally:
         try:
