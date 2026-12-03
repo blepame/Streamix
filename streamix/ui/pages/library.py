@@ -46,6 +46,10 @@ def _why(clip) -> str:
     return "\nВыбран за: " + ", ".join(reasons) if reasons else ""
 
 
+# Путь хранится отдельно: подсказка — это текст для человека, в ней бывает и речь клипа.
+PATH_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
 def _said(clip, limit: int = 90) -> str:
     """Начало расшифровки речи, если она есть."""
     text = clip["transcript"] or ""
@@ -239,6 +243,7 @@ class LibraryPage(Page):
                 item.setToolTip(clip["file_path"] + _said(clip, 2000) if column == 0 else value)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, clip["id"])
+                    item.setData(PATH_ROLE, clip["file_path"])
                     if clip["thumbnail_path"]:
                         item.setIcon(QIcon(clip["thumbnail_path"]))
                 self.table.setItem(row, column, item)
@@ -274,7 +279,7 @@ class LibraryPage(Page):
             self.status.setText("Сначала выберите клип в списке.")
             return None
         item = self.table.item(row, 0)
-        return item.data(Qt.ItemDataRole.UserRole), Path(item.toolTip())
+        return item.data(Qt.ItemDataRole.UserRole), Path(item.data(PATH_ROLE))
 
     def view(self) -> None:
         if chosen := self._selected():
