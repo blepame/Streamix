@@ -10,7 +10,8 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QStyle,
+    QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from streamix.clips import preview, smart
@@ -98,6 +99,30 @@ def space_toggles(widget: QWidget, action) -> QShortcut:
     shortcut.setAutoRepeat(False)  # удержание не должно мигать паузой
     shortcut.activated.connect(action)
     return shortcut
+
+
+class SeekSlider(QSlider):
+    """Шкала видео: щелчок переносит ползунок под курсор, дальше его можно тянуть."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            option = QStyleOptionSlider()
+            self.initStyleOption(option)
+            style, control = self.style(), QStyle.ComplexControl.CC_Slider
+            groove = style.subControlRect(
+                control, option, QStyle.SubControl.SC_SliderGroove, self
+            )
+            handle = style.subControlRect(
+                control, option, QStyle.SubControl.SC_SliderHandle, self
+            )
+            point = event.position().toPoint()
+            if not handle.contains(point):
+                self.setValue(QStyle.sliderValueFromPosition(
+                    self.minimum(), self.maximum(),
+                    point.x() - groove.x() - handle.width() // 2,
+                    max(groove.width() - handle.width(), 1), option.upsideDown,
+                ))
+        super().mousePressEvent(event)  # ползунок уже под курсором: начинается перетаскивание
 
 
 def follow_clicks(slider: QSlider, seek) -> None:
@@ -278,7 +303,7 @@ class Preview(QWidget):
         self.play_button.setToolTip("Пробел")
         self.play_button.clicked.connect(self.toggle)
         row.addWidget(self.play_button)
-        self.time = QSlider(Qt.Orientation.Horizontal)
+        self.time = SeekSlider(Qt.Orientation.Horizontal)
         self.time.setRange(0, 1000)
         self.time.setValue(300)
         self.time.valueChanged.connect(self._time_changed)

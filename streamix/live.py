@@ -33,7 +33,7 @@ from streamix.detection.events import (
     CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events, manual_event,
 )
 from streamix.media.probe import MediaError, probe
-from streamix.pipeline import SavedClip, optional_banner
+from streamix.pipeline import Look, SavedClip
 from streamix.sources.recorder import Recorder, Segment
 
 log = logging.getLogger(__name__)
@@ -202,11 +202,12 @@ class LiveSession:
         database_path: Path, cancel: threading.Event,
         on_status: Callable[[LiveStatus], None], on_clip: Callable[[SavedClip], None],
         render_slots: AbstractContextManager | None = None,  # общая очередь нарезки
+        look_source: Callable[[], tuple[Preset, Settings]] | None = None,
     ):
         self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
         self.channel = safe_name(channel)
-        self.settings, self.preset = settings, preset
-        self._banner = None
+        self.settings = settings
+        self.look = Look(preset, settings, ffprobe, look_source)
         self.database_path = database_path
         self.cancel = cancel
         self.on_status, self.on_clip = on_status, on_clip
@@ -240,7 +241,7 @@ class LiveSession:
                 log.warning("%s", error)
                 classifier = None
                 self.report.message = f"Смех и крик не распознавались. {error}"
-            self._banner, warning = optional_banner(self.settings, self.ffprobe)
+            warning = self.look.current()[2]
             self.report.message = f"{self.report.message} {warning}".strip()
             database = Database(self.database_path)
             self._calibrator = Calibrator(database.answers())
@@ -391,6 +392,9 @@ class LiveSession:
     def _render(self, event: Event, start: float, end: float, segments, database,
                 liked: bool | None = None) -> None:
         current = self.settings
+        preset, banner, warning = self.look.current()  # могли сменить во время эфира
+        if warning and warning not in self.report.message:
+            self.report.message = f"{self.report.message} {warning}".strip()
         needed = [
             s for s in segments if s.end > start - TRIM_MARGIN and s.start < end + TRIM_MARGIN
         ]
@@ -409,20 +413,20 @@ class LiveSession:
             length = min(end - start, info.duration - offset)
             with self.render_slots:
                 export_clip(self.ffmpeg, self.ffprobe, info, offset, length, target,
-                            self.preset, current.encoder, banner=self._banner)
-            total = length + (self._banner.info.duration if self._banner else 0)
+                            preset, current.encoder, banner=banner)
+            total = length + (banner.info.duration if banner else 0)
             source = self._keep_source(joined, target.stem)
             clip_id = database.add_clip(NewClip(
                 streamer=self.channel, title=target.stem, file_path=str(target),
                 stream_date=day, duration=total, size_bytes=target.stat().st_size,
                 score=event.score, event_start=event.start, event_end=event.end,
-                preset_name=self.preset.name, features=event.features,
-                preset_json=json.dumps(asdict(self.preset), ensure_ascii=False),
+                preset_name=preset.name, features=event.features,
+                preset_json=json.dumps(asdict(preset), ensure_ascii=False),
                 source_path=source, source_start=offset, source_duration=length,
                 source_owned=source is not None,
                 metrics={**self.history.metrics(start, end), "mode": current.scoring_mode},
                 chat=self._chat_around(start, end),
-                banner_info=self._banner.description() if self._banner else None,
+                banner_info=banner.description() if banner else None,
                 thumbnail_path=make_thumbnail(
                     self.ffmpeg, target, total, current.library_root
                 ),

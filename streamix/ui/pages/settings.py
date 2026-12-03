@@ -35,7 +35,7 @@ NUMBER_FIELDS = (
 
 class SettingsPage(Page):
     def __init__(self, settings: SettingsManager, database: Database, is_busy):
-        super().__init__("Настройки")
+        super().__init__("Налаштунки")
         self.settings = settings
 
         look, look_layout = card()

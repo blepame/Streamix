@@ -93,7 +93,7 @@ class ClipEditor(QDialog):
         self.length_info = label("", "muted")
         trim.addRow("Длина клипа", self.length_info)
         left.addLayout(trim)
-        self.banner_box = QCheckBox("С баннером (настраивается в Presets → Баннер)")
+        self.banner_box = QCheckBox("С баннером (настраивается в Пресеты → Баннер)")
         self.banner_box.setChecked(bool(json.loads(self.clip["banner_info"] or "null")))
         self.banner_box.setEnabled(bool(settings.current.banner_path))
         left.addWidget(self.banner_box)

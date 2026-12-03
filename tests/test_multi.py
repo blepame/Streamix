@@ -157,7 +157,7 @@ class LivePanelTest(unittest.TestCase):
 
         class Session:
             def __init__(self, ffmpeg, ffprobe, channel, settings, preset, database_path,
-                         cancel, on_status, on_clip, slots):
+                         cancel, on_status, on_clip, slots, look):
                 self.channel, self.cancel, self.slots = channel, cancel, slots
 
             def request_manual(self):
@@ -210,12 +210,16 @@ class LivePanelTest(unittest.TestCase):
         self.assertTrue(panel.active)
         self.assertFalse(second.stop_button.isHidden())
 
-        window.analysis.cancel_button.click()
+        stop = window.dashboard.stop_button
+        self.assertEqual((stop.text(), stop.isEnabled()), ("Остановить анализ", True))
+        stop.click()
+        self.assertFalse(stop.isEnabled())
         self.wait(lambda: not panel.active)
         self.assertEqual(window.analysis.status.text(), "Остановлено. Сохранено клипов: 4.")
         self.assertFalse(window.analysis.busy)
         self.assertTrue(panel.start_button.isEnabled())
         self.assertTrue(window.dashboard.start_button.isEnabled())
+        self.assertEqual((stop.text(), stop.isEnabled()), ("Остановить анализ", False))
 
     def test_load_is_explained_for_many_streams(self):
         from streamix.ui.live_panel import load_note

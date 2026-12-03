@@ -4,7 +4,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from streamix.analysis.audio import analyze_audio
@@ -54,11 +54,37 @@ def optional_banner(settings: Settings, ffprobe: str) -> tuple[Banner | None, st
         return None, f"Клипы сделаны без баннера. {error}"
 
 
+class Look:
+    """Оформление новых клипов: пресет и баннер, действующие в момент их создания.
+
+    Без source оформление не меняется. С ним можно сменить пресет, пока идёт анализ.
+    """
+
+    def __init__(self, preset: Preset, settings: Settings, ffprobe: str,
+                 source: Callable[[], tuple[Preset, Settings]] | None = None):
+        self._source = source or (lambda: (preset, settings))
+        self._ffprobe = ffprobe
+        self._key = None
+        self._banner: tuple[Banner | None, str] = (None, "")
+
+    def current(self) -> tuple[Preset, Banner | None, str]:
+        """(пресет, баннер, предупреждение о баннере)."""
+        preset, settings = self._source()
+        key = tuple(
+            getattr(settings, item.name) for item in fields(settings)
+            if item.name.startswith("banner_")
+        )
+        if key != self._key:  # файл баннера читается заново только после изменений
+            self._banner, self._key = optional_banner(settings, self._ffprobe), key
+        return preset, *self._banner
+
+
 def process_video(
     ffmpeg: str, ffprobe: str, info: MediaInfo, settings: Settings, streamer: str,
     preset: Preset, database_path: Path, cancel: threading.Event,
     on_progress: Callable[[str, float], None],
     on_clip: Callable[[SavedClip], None],
+    look_source: Callable[[], tuple[Preset, Settings]] | None = None,
 ) -> Report:
     """Выполняется в фоновом потоке. on_progress получает этап и общую долю 0..1.
 
@@ -101,8 +127,9 @@ def process_video(
             settings.clip_min_seconds, settings.clip_max_seconds,
             settings.pre_roll_seconds, settings.post_roll_seconds, settings.require_evidence,
         )
-        banner, banner_warning = optional_banner(settings, ffprobe)
-        report.warning = f"{report.warning} {banner_warning}".strip()
+        look = Look(preset, settings, ffprobe, look_source)
+        shown_warning = look.current()[2]
+        report.warning = f"{report.warning} {shown_warning}".strip()
         streamer = safe_name(streamer)
         day = stream_date(info.path)
         folder = clip_folder(settings.library_root, streamer, day)
@@ -119,6 +146,10 @@ def process_video(
                 stage = f"Создание клипа {number + 1} из {len(clips)}"
                 target = free_name(folder, f"{streamer}_{day}")
                 length = clip.end - clip.start
+                preset, banner, warning = look.current()
+                if warning and warning != shown_warning:
+                    shown_warning = warning
+                    report.warning = f"{report.warning} {warning}".strip()
                 export_clip(
                     ffmpeg, ffprobe, export_info, clip.start, length, target, preset,
                     settings.encoder, cancel,

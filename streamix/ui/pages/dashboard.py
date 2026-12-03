@@ -20,9 +20,10 @@ class DashboardPage(Page):
     open_settings = Signal()
     choose_video = Signal()
     start_live = Signal(list)
+    stop_analysis = Signal()
 
     def __init__(self, settings: SettingsManager, database: Database):
-        super().__init__("Dashboard")
+        super().__init__("Доска")
         self.settings = settings
         self.database = database
         self._check = None
@@ -41,6 +42,10 @@ class DashboardPage(Page):
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self._submit)
         row.addWidget(self.start_button)
+        self.stop_button = QPushButton("Остановить анализ")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_analysis)
+        row.addWidget(self.stop_button)
         file_button = QPushButton("Выбрать видеофайл")
         file_button.clicked.connect(self.choose_video)
         row.addWidget(file_button)
@@ -88,6 +93,10 @@ class DashboardPage(Page):
         self._live = active
         self.streams.set_locked(active)
         self._update_start_button()
+
+    def set_stop_state(self, running: bool, stopping: bool) -> None:
+        self.stop_button.setEnabled(running and not stopping)
+        self.stop_button.setText("Останавливаю…" if running and stopping else "Остановить анализ")
 
     def _submit(self) -> None:
         if self.start_button.isEnabled():
