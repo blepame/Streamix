@@ -11,7 +11,7 @@ from streamix.core.settings import SettingsManager
 from streamix.media.probe import probe
 from streamix.ui.compose import image_from_rgb
 from streamix.ui.pages.common import label
-from streamix.ui.preview import Player, Screen
+from streamix.ui.preview import Player, Screen, follow_clicks, space_toggles
 
 VIEW_WIDTH = 540
 
@@ -51,6 +51,9 @@ class ClipViewer(QDialog):
         self.position.setRange(0, int(self.info.duration * 10))
         self.position.sliderPressed.connect(self.stop)
         self.position.sliderReleased.connect(self._seek)
+        follow_clicks(self.position, self._seek)
+        self.button.setToolTip("Пробел")
+        space_toggles(self, self.toggle)
         row.addWidget(self.position, 1)
         self.clock = label("")
         self.clock.setWordWrap(False)
