@@ -33,7 +33,7 @@ from streamix.detection.events import (
     CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events, manual_event,
 )
 from streamix.media.probe import MediaError, probe
-from streamix.pipeline import Look, SavedClip
+from streamix.pipeline import Look, SavedClip, refreshed
 from streamix.sources.recorder import Recorder, Segment
 
 log = logging.getLogger(__name__)
@@ -209,6 +209,7 @@ class LiveSession:
         self.channel = safe_name(channel)
         self.settings = settings
         self.look = Look(preset, settings, ffprobe, look_source)
+        self._settings_source = look_source
         self.database_path = database_path
         self.cancel = cancel
         self.on_status, self.on_clip = on_status, on_clip
@@ -287,6 +288,7 @@ class LiveSession:
             final = stopping or not running
             while anchored and self._requests:
                 self._marked.append(self._requests.popleft() - chat.origin)
+            self._refresh_settings(database)
             # Ручные клипы идут первыми: автоматические не должны их повторить.
             self._make_manual(segments[:processed], analyzed, chat, database, final)
             self._make_clips(segments[:processed], analyzed, chat, database, final)
@@ -318,6 +320,13 @@ class LiveSession:
         loudness, voice, sounds = extract_audio(self.ffmpeg, info, idle, classifier=classifier)
         motion = extract_motion(self.ffmpeg, info, idle)
         self.history.append(segment, loudness, voice, sounds, motion)
+
+    def _refresh_settings(self, database) -> None:
+        before = self.settings
+        self.settings = refreshed(before, self._settings_source)
+        self.history.mode = self.settings.scoring_mode
+        if self.settings.per_streamer != before.per_streamer:
+            self._learn(database)
 
     def _make_clips(self, segments, analyzed, chat, database, final: bool) -> None:
         if not segments or (analyzed < WARMUP_SECONDS and not final):

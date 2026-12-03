@@ -39,6 +39,24 @@ class LookTest(unittest.TestCase):
         self.assertEqual((preset.name, banner.info.path), ("b", advert))
         self.assertIs(look.current()[1], banner)  # файл не перечитывается без изменений
 
+    def test_threshold_changed_during_analysis_is_used(self):
+        from streamix.live import LiveSession
+
+        settings = Settings(interest_threshold=40, library_root=str(self.folder))
+        now = [settings]
+        session = LiveSession(
+            FFMPEG, FFPROBE, "sky", settings, Preset(), self.folder / "db.sqlite",
+            threading.Event(), lambda _: None, lambda _: None,
+            look_source=lambda: (Preset(), now[0]),
+        )
+        database = Database(self.folder / "db.sqlite")
+        self.addCleanup(database.close)
+        now[0] = Settings(interest_threshold=70, scoring_mode="new", library_root="другая")
+        session._refresh_settings(database)
+        self.assertEqual(session.settings.interest_threshold, 70)
+        self.assertEqual(session.history.mode, "new")
+        self.assertEqual(session.settings.library_root, str(self.folder))
+
     def test_live_clip_uses_preset_chosen_during_the_stream(self):
         from streamix.detection.events import manual_event
         from streamix.live import LiveSession
