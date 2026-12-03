@@ -110,13 +110,13 @@ class LivePanel(QFrame):
     clip = Signal(object)
 
     def __init__(
-        self, settings: SettingsManager, database_path: Path, preset: Callable,
+        self, settings: SettingsManager, database_path: Path, look: Callable,
         other_busy: Callable[[], bool],
     ):
         super().__init__()
         self.setObjectName("card")
         self.settings, self.database_path = settings, database_path
-        self._preset, self._other_busy = preset, other_busy
+        self._look, self._other_busy = look, other_busy  # look() → (пресет, настройки)
         self.runs: list[_Run] = []
         # Свой пул: долгие эфиры не должны занимать потоки предпросмотра и миниатюр.
         self._pool = QThreadPool(self)
@@ -194,7 +194,7 @@ class LivePanel(QFrame):
         if not current.library_root:
             self.info.setText("Сначала выберите папку сохранения в настройках.")
             return
-        preset = self._preset()
+        preset = self._look()[0]
         self.starting.emit()
         self.info.setText(IDLE_NOTE)
         for row in self.streams.rows:
@@ -219,7 +219,7 @@ class LivePanel(QFrame):
             self.cut_info.setText(f"{hotkey.TITLE} занята другой программой, нажимайте кнопку.")
 
     def _launch(self, run: _Run, ffmpeg: str, ffprobe: str, current, preset) -> None:
-        database_path, slots = self.database_path, self._slots
+        database_path, slots, look = self.database_path, self._slots, self._look
 
         def job():
             stream = open_stream(run.channel)
@@ -228,7 +228,7 @@ class LivePanel(QFrame):
                 return LiveReport(stopped_by_user=True)
             session = LiveSession(
                 ffmpeg, ffprobe, run.channel, current, preset, database_path, run.cancel,
-                run.status.emit, run.clip.emit, slots,
+                run.status.emit, run.clip.emit, slots, look,
             )
             run.session = session
             return session.run(stream, ChatReader(run.channel))

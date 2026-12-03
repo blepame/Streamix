@@ -32,7 +32,7 @@ class PresetsPage(Page):
     changed = Signal()  # изменился список или выбранный пресет
 
     def __init__(self, settings: SettingsManager, manager: PresetManager):
-        super().__init__("Presets")
+        super().__init__("Пресеты")
         self.settings = settings
         self.manager = manager
         self.current = manager.get(settings.current.preset)
@@ -124,7 +124,7 @@ class PresetsPage(Page):
             self.banner_sliders[name] = slider
             form.addRow(title, slider)
         layout.addWidget(label(
-            "Отдельный клип можно изменить в Lists кнопкой «Редактировать».", "muted"
+            "Отдельный клип можно изменить в «Списке клипов» кнопкой «Редактировать».", "muted"
         ))
         layout.addStretch()
         self._banner_path = ""

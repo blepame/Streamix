@@ -73,6 +73,9 @@ class StreamList(QWidget):
     def remove_row(self, row: StreamRow) -> None:
         if self._locked or len(self.rows) == 1:
             return
+        self._drop(row)
+
+    def _drop(self, row: StreamRow) -> None:
         self.rows.remove(row)
         row.hide()
         row.deleteLater()
@@ -83,14 +86,21 @@ class StreamList(QWidget):
         return [row.edit.text() for row in self.rows]
 
     def set_urls(self, urls: list[str]) -> None:
+        self.mirror(urls)
+        for row in self.rows:
+            row.set_status("")
+
+    def mirror(self, urls: list[str]) -> None:
+        """Повторяет поля другого списка. Состояние под неизменившейся ссылкой остаётся."""
         urls = list(urls)[:MAX_STREAMS] or [""]
         while len(self.rows) > len(urls):
-            self.remove_row(self.rows[-1])
+            self._drop(self.rows[-1])
         while len(self.rows) < len(urls):
             self.add_row()
         for row, url in zip(self.rows, urls):
-            row.edit.setText(url)
-            row.set_status("")
+            if row.edit.text() != url:
+                row.edit.setText(url)
+                row.set_status("")
 
     def set_locked(self, locked: bool) -> None:
         """Во время анализа набор каналов не меняется."""

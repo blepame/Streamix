@@ -8,10 +8,10 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QSlider, QVBoxL
 from streamix.clips import preview
 from streamix.core.environment import find_tool
 from streamix.core.settings import SettingsManager
-from streamix.media.probe import probe
+from streamix.media.probe import MediaError, probe
 from streamix.ui.compose import image_from_rgb
 from streamix.ui.pages.common import label
-from streamix.ui.preview import Player, Screen, follow_clicks, space_toggles
+from streamix.ui.preview import Player, Screen, SeekSlider, follow_clicks, space_toggles
 
 VIEW_WIDTH = 540
 
@@ -47,9 +47,10 @@ class ClipViewer(QDialog):
         self.button = QPushButton()
         self.button.clicked.connect(self.toggle)
         row.addWidget(self.button)
-        self.position = QSlider(Qt.Orientation.Horizontal)
+        self.position = SeekSlider(Qt.Orientation.Horizontal)
         self.position.setRange(0, int(self.info.duration * 10))
-        self.position.sliderPressed.connect(self.stop)
+        self._resume = False  # играло ли видео, когда взялись за ползунок
+        self.position.sliderPressed.connect(self._grab)
         self.position.sliderReleased.connect(self._seek)
         follow_clicks(self.position, self._seek)
         self.button.setToolTip("Пробел")
@@ -104,9 +105,26 @@ class ClipViewer(QDialog):
         self._frames += 1
         self._show_time(self._start + self._frames / preview.FPS)
 
+    def _grab(self) -> None:
+        self._resume = self.player.cancel is not None
+        self.stop()
+
     def _seek(self) -> None:
+        """Играющее видео продолжает с нового места, на паузе показывается кадр оттуда."""
+        playing = self._resume or self.player.cancel is not None
+        self._resume = False
         self.begin = self.position.value() / 10
-        self.play()
+        if playing:
+            self.play()
+            return
+        try:
+            moment = min(self.begin, max(self.info.duration - 0.1, 0))
+            data = preview.grab_frame(self.ffmpeg, self.info, moment, VIEW_WIDTH)
+        except MediaError as error:
+            self.message.setText(str(error))
+            return
+        self.screen_view.show_image(image_from_rgb(*data))
+        self._show_time(self.begin)
 
     def _on_finished(self, run) -> None:
         if run is self.player.cancel:

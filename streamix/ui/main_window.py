@@ -39,11 +39,11 @@ class MainWindow(QMainWindow):
         self.presets_page = PresetsPage(settings, presets)
         self.library_page = LibraryPage(database, settings, presets)
         pages = (
-            ("Dashboard", self.dashboard),
-            ("Stream Analysis", self.analysis),
-            ("Lists", self.library_page),
-            ("Presets", self.presets_page),
-            ("Settings", self.settings_page),
+            ("Доска", self.dashboard),
+            ("Анализируй", self.analysis),
+            ("Список клипов", self.library_page),
+            ("Пресеты", self.presets_page),
+            ("Налаштунки", self.settings_page),
         )
 
         central = QWidget()
@@ -75,6 +75,9 @@ class MainWindow(QMainWindow):
         self.dashboard.choose_video.connect(self._choose_video)
         self.dashboard.start_live.connect(self._start_live)
         self.analysis.live_changed.connect(self.dashboard.set_live)
+        self.analysis.stop_state.connect(self.dashboard.set_stop_state)
+        self.dashboard.stop_analysis.connect(self.analysis.stop)
+        self._link_streams(self.dashboard.streams, self.analysis.live.streams)
         # Списки обновляются сразу, а не только при переходе на вкладку.
         self.analysis.clip_added.connect(self.library_page.schedule_refresh)
         self.analysis.clip_added.connect(self._refresh_dashboard)
@@ -104,6 +107,24 @@ class MainWindow(QMainWindow):
         if not self.analysis.busy:
             self.analysis.live.streams.set_urls(urls)
         self.analysis.live.start()
+
+    def _link_streams(self, first, second) -> None:
+        """Ссылки, вставленные на одной странице, сразу видны на другой."""
+        def follow(source, target):
+            def copy() -> None:
+                if not self._copying:
+                    self._copying = True
+                    try:
+                        target.mirror(source.urls())
+                        target.changed.emit()
+                    finally:
+                        self._copying = False
+
+            source.changed.connect(copy)
+
+        self._copying = False
+        follow(first, second)
+        follow(second, first)
 
     def closeEvent(self, event) -> None:
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.

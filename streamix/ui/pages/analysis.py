@@ -47,9 +47,10 @@ class _Progress(QObject):
 class AnalysisPage(Page):
     live_changed = Signal(bool)  # идёт ли анализ трансляции
     clip_added = Signal()        # в библиотеке появился новый клип
+    stop_state = Signal(bool, bool)  # идёт ли работа и принята ли уже остановка
 
     def __init__(self, settings: SettingsManager, database: Database, presets: PresetManager):
-        super().__init__("Stream Analysis")
+        super().__init__("Анализируй")
         self.database = database
         self.database_path = database.path
         self.settings = settings
@@ -80,7 +81,7 @@ class AnalysisPage(Page):
 
         self.live = LivePanel(
             settings, self.database_path,
-            lambda: self.presets.get(self.preset_box.currentText()),
+            self._current_look,
             lambda: self._task is not None,
         )
         self.live.starting.connect(self._live_starting)
@@ -152,6 +153,11 @@ class AnalysisPage(Page):
         self._progress.clip.connect(lambda _: self.clip_added.emit())
         self._update_buttons()
 
+    def _current_look(self):
+        """Пресет и настройки на данный момент; вызывается и из потоков анализа."""
+        current = self.settings.current
+        return self.presets.get(current.preset), current
+
     def _seconds_box(self, minimum: float, value: float) -> QDoubleSpinBox:
         box = QDoubleSpinBox()
         box.setRange(minimum, 24 * 3600)
@@ -168,8 +174,7 @@ class AnalysisPage(Page):
         self.open_button.setEnabled(not self.busy)
         self.live_changed.emit(self.live.active)
         self.live.set_blocked(self._task is not None)
-        for widget in (self.streamer_edit, self.preset_box):
-            widget.setEnabled(not self.busy)
+        self.streamer_edit.setEnabled(not self.busy)  # пресет можно менять и во время анализа
         self.export_button.setEnabled(not self.busy and self.info is not None)
         stopping = self.live.stopping if self.live.active else self._cancel.is_set()
         self.cancel_button.setEnabled(self.busy and not stopping)
@@ -178,6 +183,7 @@ class AnalysisPage(Page):
         done = self.output is not None
         self.play_button.setEnabled(done)
         self.folder_button.setEnabled(done)
+        self.stop_state.emit(self.busy, self.busy and stopping)
 
     def _remember_preset(self, name: str) -> None:
         try:
@@ -188,8 +194,6 @@ class AnalysisPage(Page):
     def refresh(self) -> None:
         """Отметки, названия и пресеты могли измениться на других страницах."""
         self._sync_rows()
-        if self.busy:
-            return
         self.preset_box.clear()
         self.preset_box.addItems(self.presets.names())
         self.preset_box.setCurrentText(self.settings.current.preset)
@@ -215,6 +219,7 @@ class AnalysisPage(Page):
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Останавливаю…")
         self.status.setText("Останавливаю: дописываю начатый клип…")
+        self.stop_state.emit(True, True)
 
     def choose_file(self) -> None:
         if self.busy:
@@ -289,7 +294,7 @@ class AnalysisPage(Page):
 
         job = lambda: process_video(
             ffmpeg, ffprobe, info, current, streamer, preset, self.database_path,
-            self._cancel, progress, self._progress.clip.emit,
+            self._cancel, progress, self._progress.clip.emit, self._current_look,
         )
         self._start(workers.Task(job), self._analyzed, self._export_failed)
 
@@ -334,7 +339,7 @@ class AnalysisPage(Page):
         elif report.unconfirmed:
             self.progress_bar.setValue(100)
             text = (f"Клипов нет: громких моментов без смеха и крика — {report.unconfirmed}, "
-                    "они пропущены (настраивается в Settings → Отбор клипов).")
+                    "они пропущены (настраивается в Налаштунки → Отбор клипов).")
         else:
             self.progress_bar.setValue(100)
             text = (f"Моментов выше порога {self.settings.current.interest_threshold} не найдено "

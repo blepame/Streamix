@@ -48,7 +48,7 @@ def _why(clip) -> str:
 
 class LibraryPage(Page):
     def __init__(self, database: Database, settings: SettingsManager, presets: PresetManager):
-        super().__init__("Lists")
+        super().__init__("Список клипов")
         self.database = database
         self.presets = presets
         self.settings = settings
