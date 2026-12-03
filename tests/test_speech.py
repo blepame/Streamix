@@ -86,6 +86,24 @@ class SpeechTest(Base):
 
 @unittest.skipUnless(HAS_QT, "PySide6 не установлен")
 class ServiceTest(Base):
+    def test_clip_with_speech_still_opens(self):
+        """Текст речи в подсказке не должен попадать в путь к файлу."""
+        from PySide6.QtWidgets import QApplication
+
+        from streamix.ui.main_window import MainWindow
+
+        QApplication.instance() or QApplication([])
+        database = self.database()
+        clip_id = self.add(database)
+        database.set_transcript(clip_id, "что он сделал? вот это да / нет")
+        window = MainWindow(SettingsManager(self.folder / "settings.json"), database)
+        self.addCleanup(window.close)
+        page = window.library_page
+        page.refresh()
+        page.table.selectRow(0)
+        self.assertIn("что он сделал", page.table.item(0, 0).toolTip())
+        self.assertEqual(page._selected(), (clip_id, self.folder / "clip.mp4"))
+
     def test_clips_are_transcribed_while_enabled(self):
         from PySide6.QtWidgets import QApplication
 
