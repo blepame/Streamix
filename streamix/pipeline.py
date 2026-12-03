@@ -54,6 +54,22 @@ def optional_banner(settings: Settings, ffprobe: str) -> tuple[Banner | None, st
         return None, f"Клипы сделаны без баннера. {error}"
 
 
+# Эти настройки действуют и на уже идущий анализ. Папка библиотеки и FFmpeg — только с запуска.
+ON_THE_FLY = (
+    "interest_threshold", "clip_min_seconds", "clip_max_seconds", "pre_roll_seconds",
+    "post_roll_seconds", "require_evidence", "encoder", "keep_sources", "scoring_mode",
+    "per_streamer",
+)
+
+
+def refreshed(settings: Settings, source: Callable[[], tuple[Preset, Settings]] | None) -> Settings:
+    """Настройки анализа с тем, что пользователь успел изменить после запуска."""
+    if source is None:
+        return settings
+    latest = source()[1]
+    return replace(settings, **{name: getattr(latest, name) for name in ON_THE_FLY})
+
+
 class Look:
     """Оформление новых клипов: пресет и баннер, действующие в момент их создания.
 
@@ -109,6 +125,7 @@ def process_video(
             "surprise": audio.surprise, "video": video.change,
         }, context={"speech": audio.speech})
         series = (audio.loudness_db, audio.excitement, audio.speech, video.motion)
+        settings = refreshed(settings, look_source)  # порог могли сменить, пока шёл анализ
         if settings.scoring_mode == "new":
             events = rescore(events, series, info.duration)
         learner = Database(database_path)
