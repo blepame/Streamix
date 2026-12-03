@@ -27,7 +27,7 @@ from streamix.clips.naming import clip_folder, safe_name
 from streamix.core.database import Database, NewClip
 from streamix.core.environment import NO_WINDOW, free_space_bytes
 from streamix.core.settings import Settings
-from streamix.detection.calibration import Calibrator
+from streamix.detection.calibration import Calibrator, load_calibrator
 from streamix.detection.formula import clip_metrics, rescore
 from streamix.detection.events import (
     CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events, manual_event,
@@ -38,6 +38,7 @@ from streamix.sources.recorder import Recorder, Segment
 
 log = logging.getLogger(__name__)
 
+RELEARN_SECONDS = 300  # при отдельных настройках новые оценки подхватываются на ходу
 HISTORY_SECONDS = 600   # по этому окну считается «обычный уровень»
 KEEP_SECONDS = 180      # столько записи хранится на диске
 WARMUP_SECONDS = 60     # раньше сравнивать не с чем
@@ -221,6 +222,7 @@ class LiveSession:
         self._skipped: list[tuple[float, float]] = []  # не прошли по лимиту
         self._budget = ClipBudget()
         self._calibrator = Calibrator()
+        self._learned_at = 0.0
         self._requests: deque[float] = deque()  # нажатия «Вырезать сейчас»
         self._marked: list[float] = []          # они же во времени записи
 
@@ -244,7 +246,7 @@ class LiveSession:
             warning = self.look.current()[2]
             self.report.message = f"{self.report.message} {warning}".strip()
             database = Database(self.database_path)
-            self._calibrator = Calibrator(database.answers())
+            self._learn(database)
             recorder = Recorder(self.ffmpeg, stream, buffer)
             chat.start()
             self._chat = chat
@@ -259,6 +261,10 @@ class LiveSession:
                 database.close()
             shutil.rmtree(buffer, ignore_errors=True)
         return self.report
+
+    def _learn(self, database) -> None:
+        self._calibrator = load_calibrator(database, self.channel, self.settings.per_streamer)
+        self._learned_at = time.monotonic()
 
     def _loop(self, recorder, chat, classifier, database) -> None:
         processed = 0
@@ -320,6 +326,8 @@ class LiveSession:
         if not segments:
             return
         current = self.settings
+        if current.per_streamer and time.monotonic() - self._learned_at >= RELEARN_SECONDS:
+            self._learn(database)
         events = self._calibrator.apply(
             self.history.events(chat.messages(since=self.history.start))
         )

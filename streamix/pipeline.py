@@ -16,7 +16,7 @@ from streamix.clips.exporter import export_clip, free_name, make_thumbnail
 from streamix.clips.naming import clip_folder, safe_name, stream_date
 from streamix.core.database import Database, NewClip
 from streamix.core.settings import Settings
-from streamix.detection.calibration import Calibrator
+from streamix.detection.calibration import load_calibrator
 from streamix.detection.events import Clip, confirmed, find_events, plan_clips
 from streamix.detection.formula import clip_metrics, rescore
 from streamix.media.probe import MediaError, MediaInfo
@@ -113,7 +113,7 @@ def process_video(
             events = rescore(events, series, info.duration)
         learner = Database(database_path)
         try:
-            events = Calibrator(learner.answers()).apply(events)
+            events = load_calibrator(learner, streamer, settings.per_streamer).apply(events)
         finally:
             learner.close()
         report.events = len(events)

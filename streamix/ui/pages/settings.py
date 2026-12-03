@@ -91,6 +91,16 @@ class SettingsPage(Page):
             "Без галочки клипом станет и просто громкий момент: клипов больше, но случайных тоже."
         )
         form.addRow("Отбор клипов", self.require_evidence)
+        self.per_streamer = QCheckBox("Отдельная настройка для каждого стримера (экспериментально)")
+        self.per_streamer.setToolTip(
+            "Учится по вашим «Да» и «Нет» отдельно по каждому стримеру: нужно от 30 оценок, "
+            "хотя бы по 8 каждого вида. Пока их мало, действует общая настройка. "
+            "Прогресс виден в списке клипов, если выбрать папку стримера."
+        )
+        form.addRow("Обучение", self.per_streamer)
+        self.save_links = QCheckBox("Запоминать вставленные ссылки на стримы")
+        self.save_links.setToolTip("Ссылки появятся снова при следующем запуске программы.")
+        form.addRow("Сохранение ссылок", self.save_links)
         self.body.addWidget(frame)
 
         self.status = label("Изменения сохраняются автоматически.", "muted")
@@ -142,7 +152,8 @@ class SettingsPage(Page):
             box.valueChanged.connect(self._changed)
         self.encoder_box.currentIndexChanged.connect(self._changed)
         self.scoring_box.currentIndexChanged.connect(self._changed)
-        for check in (self.keep_sources, self.require_evidence):
+        for check in (self.keep_sources, self.require_evidence, self.per_streamer,
+                      self.save_links):
             check.toggled.connect(self._changed)
         for edit in (self.library_edit, self.ffmpeg_edit):
             edit.editingFinished.connect(self._changed)
@@ -198,6 +209,8 @@ class SettingsPage(Page):
         self.ffmpeg_edit.setText(current.ffmpeg_dir)
         self.keep_sources.setChecked(current.keep_sources)
         self.require_evidence.setChecked(current.require_evidence)
+        self.per_streamer.setChecked(current.per_streamer)
+        self.save_links.setChecked(current.save_links)
         for key, box in self.numbers.items():
             box.setValue(getattr(current, key))
         self.encoder_box.setCurrentIndex(self.encoder_box.findData(current.encoder))
@@ -228,6 +241,8 @@ class SettingsPage(Page):
                 scoring_mode=self.scoring_box.currentData(),
                 keep_sources=self.keep_sources.isChecked(),
                 require_evidence=self.require_evidence.isChecked(),
+                per_streamer=self.per_streamer.isChecked(),
+                save_links=self.save_links.isChecked(),
                 **{key: box.value() for key, box in self.numbers.items()},
             )
         except OSError as error:

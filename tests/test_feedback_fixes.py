@@ -115,6 +115,28 @@ class InterfaceTest(unittest.TestCase):
         self.assertEqual(analysis.urls(), ["twitch.tv/third"])
         window.analysis._task = None
 
+    def test_links_are_kept_only_when_enabled(self):
+        window = self.window()
+        window.dashboard.streams.rows[0].edit.setText("twitch.tv/first")
+        window.close()
+        self.assertEqual(window.settings.current.saved_links, "")  # по умолчанию выключено
+
+        window = self.window()
+        self.assertFalse(window.settings_page.save_links.isChecked())
+        window.settings_page.save_links.setChecked(True)
+        window.analysis.live.streams.rows[0].edit.setText("twitch.tv/first")
+        window.analysis.live.streams.add_row("twitch.tv/second")
+        window.close()
+
+        window = self.window()
+        expected = ["twitch.tv/first", "twitch.tv/second"]
+        self.assertEqual(window.dashboard.streams.urls(), expected)
+        self.assertEqual(window.analysis.live.streams.urls(), expected)
+        self.assertTrue(window.dashboard.start_button.isEnabled())
+        window.settings_page.save_links.setChecked(False)
+        window.close()
+        self.assertEqual(window.settings.current.saved_links, "")
+
     def test_preset_can_be_changed_while_live(self):
         window = self.window()
         window.analysis._task = object()
