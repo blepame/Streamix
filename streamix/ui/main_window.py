@@ -45,6 +45,7 @@ class MainWindow(QMainWindow):
         presets = PresetManager(settings.path.with_name("presets.json"))
         self.analysis = AnalysisPage(settings, database, presets)
         self.presets_page = PresetsPage(settings, presets)
+        self.presets_page.set_data_root(database.path.parent)
         self.library_page = LibraryPage(database, settings, presets)
         pages = (
             ("Доска", self.dashboard),

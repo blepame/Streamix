@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QFile, QStandardPaths, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox,
     QPushButton, QTreeWidget, QTreeWidgetItem,
 )
 
@@ -66,6 +66,14 @@ class LibraryPage(Page):
         for box in (self.category, self.sort):
             box.currentIndexChanged.connect(self._fill)
             filters.addWidget(box)
+        self.hide_low = QCheckBox("Скрыть ниже порога")
+        self.hide_low.setChecked(settings.current.hide_low)
+        self.hide_low.setToolTip(
+            "Не показывать клипы с оценкой ниже порога из настроек. Клипы с ответом «Да» "
+            "остаются. Файлы не удаляются."
+        )
+        self.hide_low.toggled.connect(self._toggle_low)
+        filters.addWidget(self.hide_low)
         update_button = QPushButton("Обновить")
         update_button.setToolTip("Перечитать список клипов")
         update_button.clicked.connect(self.refresh)
@@ -80,7 +88,7 @@ class LibraryPage(Page):
         columns.addWidget(self.tree)
         self.grid = ClipGrid(database)
         self.grid.itemDoubleClicked.connect(lambda *_: self.view())
-        self.grid.rated.connect(self._summary)
+        self.grid.rated.connect(self._rated)
         self.empty = EmptyHint(self.grid, "")
         columns.addWidget(self.grid, 1)
         self.body.addLayout(columns, 1)
@@ -113,6 +121,8 @@ class LibraryPage(Page):
         self.status = label("", "muted")
         self.body.addWidget(self.status)
         self._clips: list = []
+        self._hidden = 0  # скрыто фильтром порога
+        self._described = ("", "")  # по каким ответам и какой получился текст про обучение
 
     @property
     def busy(self) -> bool:
@@ -122,7 +132,12 @@ class LibraryPage(Page):
         answers = self.database.answers()
         per_streamer = self.settings.current.per_streamer
         streamer = self._folder()[0] if per_streamer else ""
-        text = describe(self.database, streamer)
+        # Проверка обучения занимает заметное время, а ответы меняются редко.
+        key = repr((per_streamer, streamer, answers,
+                    self.database.answers(streamer) if streamer else None))
+        if key != self._described[0]:
+            self._described = (key, describe(self.database, streamer))
+        text = self._described[1]
         if per_streamer and not streamer:
             text += " Включены отдельные настройки: выберите папку стримера, чтобы увидеть его."
         old = sum(not a.features for a in answers)
@@ -133,6 +148,11 @@ class LibraryPage(Page):
         if common:
             text += " Чаще всего не нравится: " + ", ".join(common) + "."
         self.calibration.setText(text)
+
+    def _rated(self) -> None:
+        self._clips = self.database.existing_clips()  # ответ нужен в статистике
+        self._summary()
+        self._show_statistics(self._folder()[0])
 
     def schedule_refresh(self) -> None:
         """Появился новый клип. Скрытая страница и так обновится при открытии."""
@@ -184,13 +204,28 @@ class LibraryPage(Page):
             self.tree.setCurrentItem(everything)
         self.tree.blockSignals(False)
 
+    def _toggle_low(self, on: bool) -> None:
+        try:
+            self.settings.update(hide_low=on)
+        except OSError:
+            log.exception("Не удалось запомнить фильтр порога")
+        self._fill()
+
     def _fill(self, *_) -> None:
         streamer, day = self._folder()
         clips = library.select(
             self._clips, streamer, day, self.category.currentData(), self.search.text(),
             self.sort.currentData(),
         )
+        threshold = self.settings.current.interest_threshold
+        self._hidden = 0
+        if self.hide_low.isChecked():
+            kept = [c for c in clips if c["score"] >= threshold or c["liked"] == 1]
+            self._hidden = len(clips) - len(kept)
+            clips = kept
         self.empty.set_text(
+            f"Все клипы здесь ниже порога {threshold}: снимите «Скрыть ниже порога»."
+            if self._hidden and not clips else
             "По этому поиску ничего не нашлось." if self._clips
             else "Клипов пока нет. Запустите анализ на «Доске»."
         )
@@ -198,16 +233,15 @@ class LibraryPage(Page):
         self._show_statistics(streamer)
 
     def _show_statistics(self, streamer: str) -> None:
-        # Статистика по базе заново: ответы могли измениться после заполнения списка.
-        numbers = library.statistics(
-            library.select(self.database.existing_clips(), streamer=streamer)
-        )
+        numbers = library.statistics(library.select(self._clips, streamer=streamer))
         title = f"Статистика {streamer}" if streamer else "Статистика по всем стримерам"
         self.stats.setText(
             f"{title}: клипов {numbers.count}, дней {numbers.days}, средняя оценка "
             f"{numbers.average_score:.0f}, высокий интерес {numbers.high}, "
             f"общая длина {numbers.duration / 60:.1f} мин, {format_size(numbers.size_bytes)}, "
             f"ответы: да {numbers.liked}, нет {numbers.disliked}."
+            + (f" Скрыто ниже порога {self.settings.current.interest_threshold}: {self._hidden}."
+               if self._hidden else "")
         )
 
     # --- действия с выбранным клипом

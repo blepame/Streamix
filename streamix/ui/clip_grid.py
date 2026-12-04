@@ -17,10 +17,19 @@ from streamix.ui.feedback import Rating
 ID_ROLE = Qt.ItemDataRole.UserRole
 # Путь хранится отдельно: подсказка — это текст для человека, в ней бывает и речь клипа.
 PATH_ROLE = Qt.ItemDataRole.UserRole + 1
+SIGNATURE_ROLE = Qt.ItemDataRole.UserRole + 2
+# Всё, что видно на карточке: пока это не менялось, карточка не пересоздаётся.
+SHOWN = ("title", "file_path", "thumbnail_path", "streamer", "stream_date", "duration",
+         "size_bytes", "score", "category", "ai_score", "base_score", "liked", "reasons",
+         "features", "transcript")
 
 CARD_WIDTH = 164
 THUMB = QSize(126, 224)
-BATCH = 40  # столько карточек добавляется за раз: тысячи сразу подвешивают окно
+BATCH = 24  # столько карточек добавляется за раз: тысячи сразу подвешивают окно
+
+
+def _signature(clip) -> str:
+    return repr([clip[name] for name in SHOWN])
 
 
 def why(clip) -> str:
@@ -44,6 +53,7 @@ class _Line(QLabel):
         super().__init__()
         self.full = text
         self.cut = cut
+        self._fitted = -1  # ширина, под которую текст уже обрезан
         self.setTextFormat(Qt.TextFormat.PlainText)
         if name:
             self.setObjectName(name)
@@ -51,6 +61,10 @@ class _Line(QLabel):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        # Список пересчитывает размеры при каждом добавлении: повторять работу незачем.
+        if self.width() == self._fitted:
+            return
+        self._fitted = self.width()
         self.setText(self.fontMetrics().elidedText(
             self.full, self.cut, self.width()
         ))
@@ -119,36 +133,76 @@ class ClipGrid(QListWidget):
         self.verticalScrollBar().valueChanged.connect(self._scrolled)
 
     def show_clips(self, clips: list) -> None:
-        """Заменяет список, сохраняя выбранный клип и место прокрутки."""
+        """Обновляет список, сохраняя выбранный клип и место прокрутки.
+
+        Карточки, которые не изменились, остаются: новый клип стоит одной новой карточки,
+        а не пересборки всего списка.
+        """
         item = self.currentItem()
         selected = item.data(ID_ROLE) if item else None
         loaded, scrolled = self.count(), self.verticalScrollBar().value()
-        self.clear()
         self.clips = list(clips)
-        position = next((n for n, c in enumerate(self.clips) if c["id"] == selected), -1)
-        self.load_more(max(loaded, position + 1, BATCH))
-        if position >= 0:
-            self.setCurrentRow(position)
+        order = {clip["id"]: number for number, clip in enumerate(self.clips)}
+        self.setUpdatesEnabled(False)
+        try:
+            for row in reversed(range(self.count())):
+                if self.item(row).data(ID_ROLE) not in order:
+                    self._remove(row)
+            places = [order[self.item(row).data(ID_ROLE)] for row in range(self.count())]
+            if places != sorted(places):  # сменили сортировку: проще собрать заново
+                self.clear()
+            position = order.get(selected, -1)
+            wanted = min(max(loaded, position + 1, BATCH), len(self.clips))
+            for row, clip in enumerate(self.clips[:wanted]):
+                current = self.item(row)
+                if current is None or current.data(ID_ROLE) != clip["id"]:
+                    self._insert(row, clip)
+                elif current.data(SIGNATURE_ROLE) != _signature(clip):
+                    self._fill_item(current, clip)
+            while self.count() > wanted:
+                self._remove(self.count() - 1)
+            if position >= 0:
+                self.setCurrentRow(position)
+        finally:
+            self.setUpdatesEnabled(True)
         self.doItemsLayout()
         self.verticalScrollBar().setValue(scrolled)
 
     def load_more(self, count: int = BATCH) -> None:
-        for clip in self.clips[self.count():self.count() + count]:
-            card = ClipCard(self.database, clip)
-            card.rating.saved.connect(self.rated)
-            item = QListWidgetItem()
-            item.setData(ID_ROLE, clip["id"])
-            item.setData(PATH_ROLE, clip["file_path"])
-            spoken = said(clip, 2000)
-            item.setToolTip(clip["file_path"] + ("\n" + spoken if spoken else ""))
-            card.ensurePolished()
-            item.setSizeHint(QSize(CARD_WIDTH, card.sizeHint().height()))
-            self.addItem(item)
-            self.setItemWidget(item, card)
+        self.setUpdatesEnabled(False)
+        try:
+            for clip in self.clips[self.count():self.count() + count]:
+                self._insert(self.count(), clip)
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def _insert(self, row: int, clip) -> None:
+        item = QListWidgetItem()
+        item.setData(ID_ROLE, clip["id"])
+        self.insertItem(row, item)
+        self._fill_item(item, clip)
+
+    def _fill_item(self, item: QListWidgetItem, clip) -> None:
+        card = ClipCard(self.database, clip)
+        card.rating.saved.connect(self.rated)
+        item.setData(PATH_ROLE, clip["file_path"])
+        item.setData(SIGNATURE_ROLE, _signature(clip))
+        spoken = said(clip, 2000)
+        item.setToolTip(clip["file_path"] + ("\n" + spoken if spoken else ""))
+        card.ensurePolished()
+        item.setSizeHint(QSize(CARD_WIDTH, card.sizeHint().height()))
+        self.setItemWidget(item, card)
+
+    def _remove(self, row: int) -> None:
+        widget = self.itemWidget(self.item(row))
+        self.takeItem(row)
+        if widget is not None:
+            widget.hide()
+            widget.deleteLater()
 
     def card(self, row: int) -> ClipCard:
         return self.itemWidget(self.item(row))
 
     def _scrolled(self, value: int) -> None:
         if value >= self.verticalScrollBar().maximum() - 600 and self.count() < len(self.clips):
-            self.load_more()
+            self.load_more(BATCH // 2)

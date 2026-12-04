@@ -250,7 +250,7 @@ class Database:
     def pending_ai(self, since: str) -> list[sqlite3.Row]:
         """Клипы без оценки ИИ, созданные после включения функции, сначала новые."""
         return self._connection.execute(
-            """SELECT id, file_path, chat FROM clips
+            """SELECT id, file_path, chat, source_path, source_start, source_duration FROM clips
                WHERE ai_score IS NULL AND ? != '' AND created_at >= ? ORDER BY id DESC""",
             (since, since),
         ).fetchall()

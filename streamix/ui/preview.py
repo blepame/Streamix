@@ -452,6 +452,19 @@ class Preview(QWidget):
         if path:
             self.load(Path(path))
 
+    @property
+    def has_video(self) -> bool:
+        return self._wanted_video is not None
+
+    def show_still(self, image: QImage | None, text: str) -> None:
+        """Готовый кадр вместо видео; None возвращает образец."""
+        self.stop()
+        self._wanted_video = self.info = self.range = None
+        self.source = image
+        self.message.setText(text)
+        self.source_changed.emit(image or placeholder())
+        self.redraw()
+
     def load(self, path: Path, part: tuple[float, float] | None = None) -> None:
         ffprobe = find_tool("ffprobe", self.settings.current.ffmpeg_dir)
         if not ffprobe:
