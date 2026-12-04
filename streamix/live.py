@@ -24,6 +24,7 @@ from streamix.analysis.sounds import SoundClassifier, SoundModelError
 from streamix.analysis.video import extract_motion, signals_from_motion
 from streamix.clips.presets import Preset
 from streamix.clips.exporter import export_clip, free_name, make_thumbnail
+from streamix.clips.frames import EVERY_SECONDS, SECOND_AFTER, save_frame
 from streamix.clips.naming import clip_folder, safe_name
 from streamix.core.database import Database, NewClip
 from streamix.core.environment import NO_WINDOW, free_space_bytes
@@ -230,6 +231,7 @@ class LiveSession:
         self._marked: list[float] = []          # они же во времени записи
         self._broken = 0   # нечитаемых сегментов подряд
         self._removed = 0  # сегменты до этого номера уже удалены с диска
+        self._frame_at = 0.0  # когда взять следующий кадр для «Пресетов»
 
     def request_manual(self) -> None:
         """Можно вызывать из другого потока."""
@@ -289,6 +291,8 @@ class LiveSession:
                 analyzed = segment.end
                 if self.cancel.is_set() and not stopping:
                     break
+            if processed:
+                self._remember_frame(segments[processed - 1], analyzed)
             final = stopping or not running
             while anchored and self._requests:
                 self._marked.append(self._requests.popleft() - chat.origin)
@@ -341,6 +345,15 @@ class LiveSession:
             self.history.append(segment, [-100.0], [0.0], silence, [0.0])
         else:
             self._broken = 0
+
+    def _remember_frame(self, segment: Segment, analyzed: float) -> None:
+        if analyzed < self._frame_at or not segment.path.exists():
+            return
+        self._frame_at = analyzed + (EVERY_SECONDS if self._frame_at else SECOND_AFTER)
+        try:
+            save_frame(self.ffmpeg, segment.path, Path(self.database_path).parent, self.channel)
+        except (OSError, subprocess.SubprocessError) as error:
+            log.warning("Кадр для пресетов не сохранён: %s", error)
 
     def _refresh_settings(self, database) -> None:
         before = self.settings

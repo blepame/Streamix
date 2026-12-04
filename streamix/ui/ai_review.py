@@ -17,6 +17,8 @@ from streamix.analysis import gemini
 from streamix.core.database import Database
 from streamix.core.environment import NO_WINDOW, find_tool
 from streamix.core.settings import SettingsManager
+from streamix.media.probe import MediaError
+from streamix.media.ts import is_ts, repack
 
 log = logging.getLogger(__name__)
 
@@ -113,16 +115,39 @@ class AiService(QObject):
         return PAUSE_SECONDS
 
     def _small_video(self, clip) -> bytes:
-        """Уменьшенная копия клипа: модели хватает, а отправляется в разы быстрее."""
+        """Уменьшенная копия: модели хватает, а отправляется в разы быстрее.
+
+        Берётся исходный фрагмент без обрезки и баннера, чтобы ИИ видел весь кадр стрима.
+        Нет исходника — идёт готовый клип.
+        """
         ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
         if not ffmpeg:
             raise gemini.AiError("не найден FFmpeg")
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "small.mp4"
-            subprocess.run(
-                [ffmpeg, "-y", "-v", "error", "-i", clip["file_path"],
-                 "-vf", "scale=360:-2,fps=10", "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "30", "-c:a", "aac", "-ac", "1", "-b:a", "64k", str(target)],
-                check=True, capture_output=True, timeout=300, creationflags=NO_WINDOW,
-            )
+            source = Path(clip["source_path"] or "")
+            if clip["source_duration"] and source.is_file():
+                try:
+                    start, duration = clip["source_start"], clip["source_duration"]
+                    if is_ts(source):  # иначе картинка отстанет от звука, см. media/ts.py
+                        source = repack(ffmpeg, source, Path(folder) / "source.mp4",
+                                        start + duration, threading.Event())
+                    self._shrink(ffmpeg, ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
+                                          "-i", str(source)], 640, target)
+                    return target.read_bytes()
+                except (MediaError, OSError, subprocess.SubprocessError) as error:
+                    log.warning("Исходник клипа %s не читается, беру клип: %s", clip["id"], error)
+            self._shrink(ffmpeg, ["-i", clip["file_path"]], 360, target)
             return target.read_bytes()
+
+    @staticmethod
+    def _shrink(ffmpeg: str, source: list[str], side: int, target: Path) -> None:
+        """Копия не шире side (вертикальное видео — не выше side * 16 / 9)."""
+        size = f"scale={side}:{side * 16 // 9}:force_original_aspect_ratio=decrease"
+        subprocess.run(
+            [ffmpeg, "-y", "-v", "error", *source, "-map", "0:v:0", "-map", "0:a:0?",
+             "-vf", size + ":force_divisible_by=2,fps=10", "-c:v", "libx264",
+             "-preset", "veryfast", "-crf", "30", "-c:a", "aac", "-ac", "1", "-b:a", "64k",
+             str(target)],
+            check=True, capture_output=True, timeout=300, creationflags=NO_WINDOW,
+        )

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -15,6 +16,7 @@ from streamix.core.database import Database, NewClip
 from streamix.core.environment import find_tool
 from streamix.core.settings import Settings, SettingsManager
 from streamix.detection.formula import chat_score
+from streamix.media.probe import probe
 
 HAS_QT = importlib.util.find_spec("PySide6") is not None
 KEY = "test-key-not-real"
@@ -144,6 +146,60 @@ class ServiceTest(unittest.TestCase):
                 service.step()
         self.assertEqual(self.database.get_clip(number)["score"], 60)
         self.assertIn("Лимит", " ".join(statuses))
+
+    def test_ai_sees_the_uncut_source_when_it_exists(self):
+        from streamix.ui.ai_review import AiService
+
+        ffmpeg = find_tool("ffmpeg")
+
+        def video(name, size, seconds):
+            path = self.root / name
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                            f"color=size={size}:rate=10", "-f", "lavfi", "-i", "sine",
+                            "-t", str(seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", str(path)], check=True)
+            return path
+
+        def probed(data):
+            path = self.root / "got.mp4"
+            path.write_bytes(data)
+            info = probe(find_tool("ffprobe"), path)
+            return info.width, info.height, round(info.duration)
+
+        made = video("clip.mp4", "720x1280", 2)
+        service = AiService(self.database.path, self.settings)
+        for source in ("source.mp4", "source.ts"):
+            row = {"id": 1, "file_path": str(made), "source_start": 1.0, "source_duration": 3.0,
+                   "source_path": str(video(source, "1280x720", 6))}
+            self.assertEqual(probed(service._small_video(row)), (640, 360, 3))
+        for missing in (None, str(self.root / "gone.ts")):
+            row["source_path"] = missing
+            self.assertEqual(probed(service._small_video(row)), (360, 640, 2))
+        broken = self.root / "broken.ts"
+        broken.write_bytes(b"x")
+        row["source_path"] = str(broken)
+        self.assertEqual(probed(service._small_video(row)), (360, 640, 2))
+
+    def test_library_can_hide_clips_below_threshold(self):
+        from streamix.clips.presets import PresetManager
+        from streamix.ui.pages.library import LibraryPage
+
+        self.settings.update(interest_threshold=65)
+        low = self.database.add_clip(clip(self.root, "low", 30))
+        liked = self.database.add_clip(clip(self.root, "liked", 20))
+        self.database.add_clip(clip(self.root, "high", 90))
+        self.database.set_feedback(liked, True)
+        manager = PresetManager(self.root / "presets.json")
+        page = LibraryPage(self.database, self.settings, manager)
+        page.refresh()
+        self.assertEqual(page.grid.count(), 3)
+        page.hide_low.setChecked(True)
+        self.assertEqual(page.grid.count(), 2)
+        self.assertIn("Скрыто ниже порога 65: 1", page.stats.text())
+        self.assertTrue(self.settings.current.hide_low)
+        self.assertIsNotNone(self.database.get_clip(low))
+        page.hide_low.setChecked(False)
+        self.assertEqual(page.grid.count(), 3)
 
     def test_enabling_needs_consent(self):
         from PySide6.QtWidgets import QMessageBox

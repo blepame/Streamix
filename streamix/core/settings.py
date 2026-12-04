@@ -59,6 +59,7 @@ class Settings:
     local_streamer: str = "Local"
     speech_text: bool = False  # бета: расшифровка речи клипов
     wait_stream: bool = False  # ждать начала эфира и следующих эфиров, пока не нажат «Стоп»
+    hide_low: bool = False  # в списке клипов не показывать оценки ниже порога
     ai_review: bool = False  # эксперимент: новые клипы оценивает ИИ Google (по ключу)
     ai_since: str = ""        # когда включили (UTC): более старые клипы не отправляются
     save_links: bool = False  # запоминать ссылки на эфиры между запусками

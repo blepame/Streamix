@@ -2,14 +2,17 @@
 
 import logging
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from streamix.clips.frames import frames, streamers
 from streamix.clips.presets import (
     BUILTIN_NAMES, Preset, PresetManager, bindings, pack_bindings, streamer_key,
 )
@@ -30,6 +33,9 @@ BANNER_SLIDERS = (
     ("banner_moment", "Момент появления, % клипа"),
 )
 
+SAMPLE_TEXT = "Показан образец кадра. Выберите видео, чтобы увидеть настоящий."
+
+
 class PresetsPage(Page):
     changed = Signal()  # изменился список или выбранный пресет
 
@@ -39,6 +45,10 @@ class PresetsPage(Page):
         self.manager = manager
         self.current = manager.get(settings.current.preset)
         self._loading = False  # заполнение полей баннера
+        self.data_root = settings.path.parent  # главное окно задаёт папку данных
+        self.streamer = ""       # для кого настраивается кадр; пусто — общий пресет
+        self._frame = 0          # какой из сохранённых кадров показан
+        self._still = False      # в предпросмотре кадр стримера
 
         columns = QHBoxLayout()
         self.body.addLayout(columns)
@@ -53,8 +63,19 @@ class PresetsPage(Page):
         tabs.addTab(self._streamers_tab(), "Стримеры")
 
         row = QHBoxLayout()
+        row.addWidget(label("Стример"))
+        self.who = QComboBox()
+        self.who.currentIndexChanged.connect(self._who_changed)
+        row.addWidget(self.who, 1)
+        self.other_frame = QPushButton("Другой кадр")
+        self.other_frame.setToolTip("Перелистать последние сохранённые кадры эфира")
+        self.other_frame.clicked.connect(self._next_frame)
+        row.addWidget(self.other_frame)
+        left.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(label("Пресет"))
         self.names = QComboBox()
-        self.names.currentTextChanged.connect(self._select)
+        self.names.currentTextChanged.connect(self._chosen)
         row.addWidget(self.names, 1)
         new = QPushButton("Новый…")
         new.clicked.connect(self._new)
@@ -90,6 +111,7 @@ class PresetsPage(Page):
         self.body.addStretch()
         self._load_banner()
         self._fill_names(self.current.name)
+        self._fill_streamers()
 
     # --- свой пресет у стримера
 
@@ -97,8 +119,9 @@ class PresetsPage(Page):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(label(
-            "Веб-камера у каждого стримера стоит по-своему. Создайте на вкладке «Кадр» пресет "
-            "под стримера, сохраните и привяжите здесь. У остальных действует общий пресет.",
+            "Веб-камера у каждого стримера стоит по-своему. Проще всего на вкладке «Кадр» "
+            "выбрать стримера, обвести камеру и нажать «Сохранить». Здесь можно привязать "
+            "готовый пресет по нику. У остальных действует общий пресет.",
             "muted",
         ))
         self.per_streamer = QCheckBox("Свой пресет для каждого стримера")
@@ -135,6 +158,18 @@ class PresetsPage(Page):
         return tab
 
     def _show_hint(self) -> None:
+        if self.streamer:
+            current = self.settings.current
+            own = bindings(current).get(self.streamer)
+            if own and current.per_streamer_preset:
+                text = f"Для клипов {self.streamer} используется пресет «{own}»."
+            else:
+                text = f"У {self.streamer} пока общий пресет."
+            self.hint.setText(
+                text + " Выбор пресета сразу назначает его стримеру. Чтобы указать камеру, "
+                "нужен вид «Игра и веб-камера»; после этого нажмите «Сохранить»."
+            )
+            return
         if self.settings.current.per_streamer_preset:
             text = (
                 "Здесь пресет только настраивается. Общий пресет выбирается на странице анализа, "
@@ -150,6 +185,87 @@ class PresetsPage(Page):
             item = QListWidgetItem(f"{nick} — {name}")
             item.setData(Qt.ItemDataRole.UserRole, nick)
             self.bound_list.addItem(item)
+        if hasattr(self, "who") and hasattr(self, "preview"):
+            self._fill_streamers()
+
+    # --- настройка кадра конкретного стримера
+
+    def _fill_streamers(self) -> None:
+        nicks = sorted({*streamers(self.data_root), *bindings(self.settings.current)})
+        if self.streamer:
+            nicks = sorted({*nicks, self.streamer})
+        self.who.blockSignals(True)
+        self.who.clear()
+        self.who.addItem("Все (общий пресет)", "")
+        for nick in nicks:
+            self.who.addItem(nick, nick)
+        self.who.setCurrentIndex(max(self.who.findData(self.streamer), 0))
+        self.who.blockSignals(False)
+        if not self.preview.has_video:  # выбранное пользователем видео не заменяется
+            self._show_frame()
+
+    def _who_changed(self, *_) -> None:
+        self.streamer = self.who.currentData() or ""
+        self._frame = 0
+        current = self.settings.current
+        name = bindings(current).get(self.streamer) if self.streamer else None
+        if name not in self.manager.names():
+            name = current.preset
+        self._fill_names(self.manager.get(name).name)
+        self._show_hint()
+        self._show_frame()
+
+    def set_data_root(self, root: Path) -> None:
+        self.data_root = root
+        self._fill_streamers()
+
+    def _next_frame(self) -> None:
+        self._frame += 1
+        self._show_frame()
+
+    def _show_frame(self) -> None:
+        saved = frames(self.data_root, self.streamer) if self.streamer else []
+        self.other_frame.setVisible(len(saved) > 1)
+        if saved:
+            self._frame %= len(saved)
+            path = saved[self._frame]
+            image = QImage(str(path))
+            if not image.isNull():
+                taken = datetime.fromtimestamp(path.stat().st_mtime).strftime("%d.%m %H:%M")
+                self.preview.show_still(
+                    image, f"Кадр эфира {self.streamer} от {taken} ({self._frame + 1} из {len(saved)})"
+                )
+                self._still = True
+                return
+        if self._still and not self.preview.has_video:
+            self._still = False
+            self.preview.show_still(None, SAMPLE_TEXT)
+        if self.streamer:
+            self.preview.message.setText(
+                f"Кадра {self.streamer} ещё нет: он сохранится сам во время анализа эфира."
+            )
+        elif not self.preview.has_video:
+            self.preview.message.setText(SAMPLE_TEXT)
+
+    def _assign(self, name: str) -> bool:
+        value = bindings(self.settings.current)
+        value[self.streamer] = name
+        if not self._update_settings(
+            streamer_presets=pack_bindings(value), per_streamer_preset=True
+        ):
+            return False
+        self.per_streamer.setChecked(True)
+        self._show_bindings()
+        return True
+
+    def _chosen(self, name: str) -> None:
+        """Пользователь выбрал пресет в списке."""
+        assigned = bool(self.streamer) and self._assign(name)
+        self._select(name)
+        if self.streamer:
+            self._show_hint()
+        if assigned:
+            self.status.setText(f"Назначено стримеру {self.streamer}.")
 
     def _toggle_streamers(self, enabled: bool) -> None:
         if not self._update_settings(per_streamer_preset=enabled):
@@ -321,7 +437,8 @@ class PresetsPage(Page):
         self._load()
         # Со своими пресетами у стримеров открыть пресет для настройки — не значит сделать общим.
         current = self.settings.current
-        if not current.per_streamer_preset and current.preset != self.current.name:
+        if (not self.streamer and not current.per_streamer_preset
+                and current.preset != self.current.name):
             try:
                 self.settings.update(preset=self.current.name)
             except OSError:
@@ -340,10 +457,25 @@ class PresetsPage(Page):
         self.preview.set_preset(preset)
 
     def _save(self) -> None:
+        preset = self.current
+        if self.streamer and preset.name != self.streamer:
+            # Общим пресетом пользуются и другие: камера стримера не должна менять их клипы.
+            current = self.settings.current
+            others = {n for nick, n in bindings(current).items() if nick != self.streamer}
+            if preset.name in BUILTIN_NAMES | others | {current.preset}:
+                preset = replace(preset, name=self.streamer[:60])
         try:
-            self.current = self.manager.save(self.current)
+            self.current = self.manager.save(preset)
         except OSError as error:
             self.status.setText(f"Не удалось сохранить: {error}")
+            return
+        if self.streamer:
+            name = self.current.name
+            if not self._assign(name):
+                return
+            self._fill_names(name)
+            self._show_hint()
+            self.status.setText(f"Сохранено: пресет «{name}» у стримера {self.streamer}.")
             return
         self.status.setText("Пресет сохранён.")
         self.changed.emit()
@@ -379,6 +511,7 @@ class PresetsPage(Page):
         self._fill_names(name if name in BUILTIN_NAMES else self.manager.names()[0])
 
     def refresh(self) -> None:
+        self._fill_streamers()
         self._apply_banner()
         self.preview.redraw()
 
