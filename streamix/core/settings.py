@@ -54,6 +54,8 @@ class Settings:
     require_evidence: bool = True  # клип только при смехе, крике или реакции чата
     scoring_mode: str = "classic"  # classic или new (проверяемая формула)
     per_streamer: bool = False  # экспериментально: своя подстройка по оценкам у каждого стримера
+    per_streamer_preset: bool = False  # у привязанных стримеров свой пресет 9:16
+    streamer_presets: str = ""  # JSON: ник в нижнем регистре -> имя пресета
     local_streamer: str = "Local"
     speech_text: bool = False  # бета: расшифровка речи клипов
     save_links: bool = False  # запоминать ссылки на эфиры между запусками

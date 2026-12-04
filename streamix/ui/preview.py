@@ -7,8 +7,8 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QStyle,
     QStyleOptionSlider, QVBoxLayout, QWidget,
@@ -22,7 +22,7 @@ from streamix.media.probe import MediaInfo, probe
 from streamix.media.runner import Cancelled
 from streamix.ui import workers
 from streamix.ui.audio_out import RATE, AudioError, AudioOutput, scale_volume
-from streamix.ui.compose import Placement, compose, image_from_rgb
+from streamix.ui.compose import Placement, compose, image_from_rgb, placeholder
 from streamix.ui.pages.common import label
 
 log = logging.getLogger(__name__)
@@ -43,6 +43,24 @@ class RegionLabel(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._band = QRubberBand(QRubberBand.Shape.Rectangle, self)
         self._origin = None
+        self._region = None  # выбранная область в долях кадра
+        self.show_frame(placeholder())  # выделять можно и без видео
+
+    def set_region(self, left: float, top: float, width: float, height: float) -> None:
+        self._region = (left, top, width, height)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._region is None:
+            return
+        left, top, width, height = self._region
+        painter = QPainter(self)
+        painter.setPen(QPen(self.palette().highlight().color(), 2))
+        painter.drawRect(QRectF(
+            left * self.width(), top * self.height(),
+            width * self.width(), height * self.height(),
+        ).adjusted(1, 1, -1, -1))
 
     def show_frame(self, image: QImage) -> None:
         self.setPixmap(QPixmap.fromImage(image).scaledToWidth(
@@ -324,7 +342,7 @@ class Preview(QWidget):
         sound.addWidget(self.volume, 1)
         layout.addLayout(sound)
         self.player.volume = self.volume.value() / 100
-        self.message = label("Выберите видео, чтобы увидеть результат.", "muted")
+        self.message = label("Показан образец кадра. Выберите видео, чтобы увидеть настоящий.", "muted")
         self.message.setFixedWidth(304)
         layout.addWidget(self.message)
         layout.addStretch()
@@ -422,6 +440,8 @@ class Preview(QWidget):
             banner = self._playing_banner
         else:
             source, banner = self.source, self.banner_image
+        if source is None:  # видео не выбрано: настройки видны на образце кадра
+            source = placeholder()
         self.canvas = compose(source, preset, banner, self.placement)
         self.screen.show_image(self.canvas)
 

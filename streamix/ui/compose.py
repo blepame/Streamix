@@ -7,7 +7,7 @@
 from dataclasses import dataclass
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
 
 from streamix.clips.presets import Preset
 
@@ -24,6 +24,24 @@ class Placement:
 
 def image_from_rgb(data: bytes, width: int, height: int) -> QImage:
     return QImage(data, width, height, width * 3, QImage.Format.Format_RGB888).copy()
+
+
+def placeholder() -> QImage:
+    """Образец кадра 16:9 с сеткой: на нём задают веб-камеру, пока нет своего видео."""
+    image = QImage(960, 540, QImage.Format.Format_RGB32)
+    image.fill(QColor("#262935"))
+    painter = QPainter(image)
+    painter.setPen(QPen(QColor("#4a4f63"), 2))
+    for number in range(1, 10):
+        painter.drawLine(number * 96, 0, number * 96, 540)
+        painter.drawLine(0, number * 54, 960, number * 54)
+    painter.setPen(QColor("#c9ccd8"))
+    font = painter.font()
+    font.setPixelSize(34)
+    painter.setFont(font)
+    painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "Образец кадра стрима 16:9")
+    painter.end()
+    return image
 
 
 def _region(image: QImage, left: float, top: float, width: float, height: float) -> QRectF:
