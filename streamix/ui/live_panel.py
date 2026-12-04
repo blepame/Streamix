@@ -116,7 +116,7 @@ class LivePanel(QFrame):
         super().__init__()
         self.setObjectName("card")
         self.settings, self.database_path = settings, database_path
-        self._look, self._other_busy = look, other_busy  # look() → (пресет, настройки)
+        self._look, self._other_busy = look, other_busy  # look(стример) → (пресет, настройки)
         self.runs: list[_Run] = []
         # Свой пул: долгие эфиры не должны занимать потоки предпросмотра и миниатюр.
         self._pool = QThreadPool(self)
@@ -194,7 +194,6 @@ class LivePanel(QFrame):
         if not current.library_root:
             self.info.setText("Сначала выберите папку сохранения в настройках.")
             return
-        preset = self._look()[0]
         self.starting.emit()
         self.info.setText(IDLE_NOTE)
         for row in self.streams.rows:
@@ -209,7 +208,7 @@ class LivePanel(QFrame):
             run.row.stop_button.setEnabled(True)
             run.row.stop_button.show()
             self.cut_target.addItem(run.channel)
-            self._launch(run, ffmpeg, ffprobe, current, preset)
+            self._launch(run, ffmpeg, ffprobe, current)
         self.cut_target.setVisible(len(self.runs) > 1)
         self.changed.emit()
         if self._hotkey.register(int(self.window().winId())):
@@ -218,8 +217,10 @@ class LivePanel(QFrame):
         else:
             self.cut_info.setText(f"{hotkey.TITLE} занята другой программой, нажимайте кнопку.")
 
-    def _launch(self, run: _Run, ffmpeg: str, ffprobe: str, current, preset) -> None:
-        database_path, slots, look = self.database_path, self._slots, self._look
+    def _launch(self, run: _Run, ffmpeg: str, ffprobe: str, current) -> None:
+        database_path, slots = self.database_path, self._slots
+        look = lambda: self._look(run.channel)  # у каждого эфира может быть свой пресет
+        preset = look()[0]
 
         def job():
             stream = open_stream(run.channel)

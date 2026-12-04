@@ -61,7 +61,7 @@ class FrameControls(QWidget):
         self.cam_on_top = QCheckBox("Камера сверху")
         self.cam_on_top.toggled.connect(self._edited)
         form.addRow("", self.cam_on_top)
-        self.cam_hint = label("Выделите мышью веб-камеру на кадре ниже:", "muted")
+        self.cam_hint = label("Выделите мышью веб-камеру на кадре ниже (рамка — текущая область):", "muted")
         layout.addWidget(self.cam_hint)
         self.source = RegionLabel()
         self.source.selected.connect(self._camera_selected)
@@ -93,6 +93,8 @@ class FrameControls(QWidget):
         self.cam_on_top.setVisible(camera)
         self.cam_hint.setVisible(camera)
         self.source.setVisible(camera)
+        self.source.set_region(self.preset.cam_left, self.preset.cam_top,
+                               self.preset.cam_width, self.preset.cam_height)
 
     def _apply(self, preset: Preset) -> None:
         self.preset = preset.normalized()

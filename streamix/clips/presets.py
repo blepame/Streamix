@@ -7,6 +7,8 @@ import re
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from streamix.core.twitch_url import parse_channel
+
 log = logging.getLogger(__name__)
 
 MODES = {
@@ -79,6 +81,25 @@ BUILTIN = (
 BUILTIN_NAMES = {preset.name for preset in BUILTIN}
 
 
+def streamer_key(text: str) -> str:
+    """Ник из поля ввода: можно вставить и ссылку на канал."""
+    return (parse_channel(text) or text.strip()).casefold()
+
+
+def bindings(settings) -> dict[str, str]:
+    """Привязки «стример -> пресет» из настроек."""
+    try:
+        data = json.loads(settings.streamer_presets or "{}")
+        return {str(nick): str(name) for nick, name in data.items()}
+    except (ValueError, AttributeError):
+        log.warning("Привязки пресетов к стримерам повреждены")
+        return {}
+
+
+def pack_bindings(value: dict[str, str]) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True) if value else ""
+
+
 class PresetManager:
     """Встроенные пресеты можно менять и возвращать к исходным, свои — создавать и удалять."""
 
@@ -108,6 +129,14 @@ class PresetManager:
         if name in self._saved:
             return self._saved[name]
         return next((p for p in BUILTIN if p.name == name), BUILTIN[0])
+
+    def pick(self, settings, streamer: str = "") -> Preset:
+        """Пресет для клипа стримера: привязанный к нему, иначе общий."""
+        if settings.per_streamer_preset:
+            name = bindings(settings).get(streamer_key(streamer))
+            if name in self.names():
+                return self.get(name)
+        return self.get(settings.preset)
 
     def save(self, preset: Preset) -> Preset:
         preset = preset.normalized()

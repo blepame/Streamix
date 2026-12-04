@@ -12,14 +12,15 @@ from pathlib import Path
 
 import numpy as np
 
+from streamix.analysis import HOP
 from streamix.analysis.chat import ChatMessage
 from streamix.clips.presets import Preset
 from streamix.core.database import Database
 from streamix.core.environment import find_tool
 from streamix.core.settings import Settings
 from streamix.detection.events import Event
-from streamix.live import BUFFER_DIR, ClipBudget, LiveSession
-from streamix.media.probe import probe
+from streamix.live import BUFFER_DIR, KEEP_SECONDS, MAX_BROKEN, ClipBudget, LiveSession
+from streamix.media.probe import MediaError, probe
 from streamix.sources.chat import ChatReader, parse_line
 from streamix.sources.recorder import Segment
 
@@ -85,6 +86,37 @@ class FakeChat:
 
 
 @unittest.skipUnless(FFMPEG and FFPROBE, "нужны FFmpeg и FFprobe")
+class LongStreamTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.session = LiveSession(
+            "x", "x", "chan", Settings(library_root=str(self.folder)), Preset(),
+            self.folder / "a.db", threading.Event(), lambda s: None, lambda c: None,
+        )
+
+    def segment(self, number):
+        return Segment(self.folder / f"{number}.ts", number * 10.0, number * 10.0 + 10)
+
+    def test_broken_segment_is_skipped_until_too_many(self):
+        for number in range(MAX_BROKEN - 1):  # файлов нет: ffprobe их не прочитает
+            self.session._analyze_safely(self.segment(number), None)
+        self.assertEqual(len(self.session.history.loudness) * HOP, (MAX_BROKEN - 1) * 10)
+        with self.assertRaises(MediaError):
+            self.session._analyze_safely(self.segment(MAX_BROKEN), None)
+
+    def test_old_segments_are_removed_once(self):
+        segments = [self.segment(number) for number in range(40)]
+        for segment in segments:
+            segment.path.write_bytes(b"x")
+        self.session._cleanup(segments, 400.0)
+        left = [s for s in segments if s.path.exists()]
+        self.assertEqual(left, segments[self.session._removed:])
+        self.assertGreater(self.session._removed, 0)
+        self.assertGreaterEqual(left[0].end, 400 - KEEP_SECONDS)
+
+
 class LiveSessionTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

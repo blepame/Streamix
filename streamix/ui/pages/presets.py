@@ -6,11 +6,13 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog,
-    QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLineEdit,
+    QListWidget, QListWidgetItem, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from streamix.clips.presets import BUILTIN_NAMES, Preset, PresetManager
+from streamix.clips.presets import (
+    BUILTIN_NAMES, Preset, PresetManager, bindings, pack_bindings, streamer_key,
+)
 from streamix.core.settings import LIMITS, SettingsManager
 from streamix.ui.compose import Placement
 from streamix.ui.frame_controls import FrameControls
@@ -48,6 +50,7 @@ class PresetsPage(Page):
         left = QVBoxLayout(frame_tab)
         tabs.addTab(frame_tab, "Кадр")
         tabs.addTab(self._banner_tab(), "Баннер")
+        tabs.addTab(self._streamers_tab(), "Стримеры")
 
         row = QHBoxLayout()
         self.names = QComboBox()
@@ -60,10 +63,9 @@ class PresetsPage(Page):
         row.addWidget(new)
         row.addWidget(self.delete)
         left.addLayout(row)
-        left.addWidget(label(
-            "Выбранный здесь пресет применяется ко всем новым клипам. "
-            "Изменения сохраняются кнопкой «Сохранить».", "muted"
-        ))
+        self.hint = label("", "muted")
+        left.addWidget(self.hint)
+        self._show_hint()
 
         self.controls = FrameControls()
         self.controls.changed.connect(self._edited)
@@ -88,6 +90,106 @@ class PresetsPage(Page):
         self.body.addStretch()
         self._load_banner()
         self._fill_names(self.current.name)
+
+    # --- свой пресет у стримера
+
+    def _streamers_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(label(
+            "Веб-камера у каждого стримера стоит по-своему. Создайте на вкладке «Кадр» пресет "
+            "под стримера, сохраните и привяжите здесь. У остальных действует общий пресет.",
+            "muted",
+        ))
+        self.per_streamer = QCheckBox("Свой пресет для каждого стримера")
+        self.per_streamer.setChecked(self.settings.current.per_streamer_preset)
+        self.per_streamer.toggled.connect(self._toggle_streamers)
+        layout.addWidget(self.per_streamer)
+        row = QHBoxLayout()
+        self.nick = QLineEdit()
+        self.nick.setPlaceholderText("Ник или ссылка на канал")
+        self.nick.returnPressed.connect(self.bind)
+        row.addWidget(self.nick, 1)
+        self.bound_preset = QComboBox()
+        row.addWidget(self.bound_preset, 1)
+        add = QPushButton("Привязать")
+        add.setObjectName("primary")
+        add.clicked.connect(self.bind)
+        row.addWidget(add)
+        layout.addLayout(row)
+        self.bound_list = QListWidget()
+        layout.addWidget(self.bound_list)
+        row = QHBoxLayout()
+        unbind = QPushButton("Убрать привязку")
+        unbind.clicked.connect(self.unbind)
+        row.addWidget(unbind)
+        self.bind_status = label("", "muted")
+        row.addWidget(self.bind_status, 1)
+        layout.addLayout(row)
+        layout.addWidget(label(
+            "Для видеофайлов ником считается поле «Стример (имя папки)». "
+            "Уже созданные клипы не меняются.", "muted"
+        ))
+        self._show_bindings()
+        return tab
+
+    def _show_hint(self) -> None:
+        if self.settings.current.per_streamer_preset:
+            text = (
+                "Здесь пресет только настраивается. Общий пресет выбирается на странице анализа, "
+                "пресеты стримеров — на вкладке «Стримеры»."
+            )
+        else:
+            text = "Выбранный здесь пресет применяется ко всем новым клипам."
+        self.hint.setText(text + " Изменения сохраняются кнопкой «Сохранить».")
+
+    def _show_bindings(self) -> None:
+        self.bound_list.clear()
+        for nick, name in sorted(bindings(self.settings.current).items()):
+            item = QListWidgetItem(f"{nick} — {name}")
+            item.setData(Qt.ItemDataRole.UserRole, nick)
+            self.bound_list.addItem(item)
+
+    def _toggle_streamers(self, enabled: bool) -> None:
+        if not self._update_settings(per_streamer_preset=enabled):
+            return
+        self._show_hint()
+        if not enabled:  # открытый пресет снова должен совпадать с общим
+            self._fill_names(self.settings.current.preset)
+
+    def _update_settings(self, **changes) -> bool:
+        try:
+            self.settings.update(**changes)
+        except OSError as error:
+            log.exception("Не удалось сохранить привязки пресетов")
+            self.bind_status.setText(f"Не удалось сохранить: {error}")
+            return False
+        return True
+
+    def bind(self) -> None:
+        nick = streamer_key(self.nick.text())
+        if not nick:
+            self.bind_status.setText("Введите ник стримера.")
+            return
+        value = bindings(self.settings.current)
+        value[nick] = self.bound_preset.currentText()
+        if not self._update_settings(streamer_presets=pack_bindings(value)):
+            return
+        self.nick.clear()
+        self._show_bindings()
+        self.per_streamer.setChecked(True)  # привязали — значит, хотят пользоваться
+        self.bind_status.setText(f"Привязано: {nick}.")
+
+    def unbind(self) -> None:
+        item = self.bound_list.currentItem()
+        if item is None:
+            self.bind_status.setText("Выберите стримера в списке.")
+            return
+        value = bindings(self.settings.current)
+        value.pop(item.data(Qt.ItemDataRole.UserRole), None)
+        if self._update_settings(streamer_presets=pack_bindings(value)):
+            self._show_bindings()
+            self.bind_status.setText("Привязка убрана.")
 
     # --- баннер
 
@@ -207,12 +309,18 @@ class PresetsPage(Page):
         self.names.addItems(self.manager.names())
         self.names.setCurrentText(chosen)
         self.names.blockSignals(False)
+        chosen_bound = self.bound_preset.currentText()
+        self.bound_preset.clear()
+        self.bound_preset.addItems(self.manager.names())
+        self.bound_preset.setCurrentText(chosen_bound or chosen)
         self._select(self.names.currentText())
 
     def _select(self, name: str) -> None:
         self.current = self.manager.get(name)
         self._load()
-        if self.settings.current.preset != self.current.name:
+        # Со своими пресетами у стримеров открыть пресет для настройки — не значит сделать общим.
+        current = self.settings.current
+        if not current.per_streamer_preset and current.preset != self.current.name:
             try:
                 self.settings.update(preset=self.current.name)
             except OSError:
@@ -257,6 +365,16 @@ class PresetsPage(Page):
     def _remove(self) -> None:
         name = self.current.name
         self.manager.remove(name)
+        if name not in BUILTIN_NAMES:
+            value = bindings(self.settings.current)
+            kept = {nick: preset for nick, preset in value.items() if preset != name}
+            changes = {}
+            if kept != value:
+                changes["streamer_presets"] = pack_bindings(kept)
+            if self.settings.current.preset == name:
+                changes["preset"] = self.manager.names()[0]
+            if changes and self._update_settings(**changes):
+                self._show_bindings()
         self._fill_names(name if name in BUILTIN_NAMES else self.manager.names()[0])
 
     def refresh(self) -> None:

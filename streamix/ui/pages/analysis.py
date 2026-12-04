@@ -153,10 +153,10 @@ class AnalysisPage(Page):
         self._progress.clip.connect(lambda _: self.clip_added.emit())
         self._update_buttons()
 
-    def _current_look(self):
+    def _current_look(self, streamer: str = ""):
         """Пресет и настройки на данный момент; вызывается и из потоков анализа."""
         current = self.settings.current
-        return self.presets.get(current.preset), current
+        return self.presets.pick(current, streamer), current
 
     def _seconds_box(self, minimum: float, value: float) -> QDoubleSpinBox:
         box = QDoubleSpinBox()
@@ -282,8 +282,8 @@ class AnalysisPage(Page):
         except OSError:
             log.exception("Не удалось сохранить настройки анализа")
         info = self.info
-        preset = self.presets.get(self.preset_box.currentText())
         streamer = self.streamer_edit.text()
+        preset = self.presets.pick(current, streamer)
         self._cancel.clear()
         self.table.setRowCount(0)
         self.progress_bar.setValue(0)
@@ -294,7 +294,8 @@ class AnalysisPage(Page):
 
         job = lambda: process_video(
             ffmpeg, ffprobe, info, current, streamer, preset, self.database_path,
-            self._cancel, progress, self._progress.clip.emit, self._current_look,
+            self._cancel, progress, self._progress.clip.emit,
+            lambda: self._current_look(streamer),
         )
         self._start(workers.Task(job), self._analyzed, self._export_failed)
 
@@ -365,7 +366,7 @@ class AnalysisPage(Page):
             self.status.setText("Сначала выберите папку сохранения в настройках.")
             return
         target = free_name(Path(current.library_root) / MANUAL_DIR_NAME, self.info.path.stem[:60])
-        preset = self.presets.get(self.preset_box.currentText())
+        preset = self.presets.pick(current, self.streamer_edit.text())
         arguments = (
             ffmpeg, ffprobe, self.info, self.start_box.value(), self.length_box.value(),
             target, preset, current.encoder,

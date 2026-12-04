@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -38,6 +39,7 @@ from streamix.sources.recorder import Recorder, Segment
 
 log = logging.getLogger(__name__)
 
+MAX_BROKEN = 6  # столько нечитаемых сегментов подряд — уже не случайный сбой
 RELEARN_SECONDS = 300  # при отдельных настройках новые оценки подхватываются на ходу
 HISTORY_SECONDS = 600   # по этому окну считается «обычный уровень»
 KEEP_SECONDS = 180      # столько записи хранится на диске
@@ -226,6 +228,8 @@ class LiveSession:
         self._learned_at = 0.0
         self._requests: deque[float] = deque()  # нажатия «Вырезать сейчас»
         self._marked: list[float] = []          # они же во времени записи
+        self._broken = 0   # нечитаемых сегментов подряд
+        self._removed = 0  # сегменты до этого номера уже удалены с диска
 
     def request_manual(self) -> None:
         """Можно вызывать из другого потока."""
@@ -280,7 +284,7 @@ class LiveSession:
                 chat.origin = time.monotonic() - segments[-1].end
                 anchored = True
             for segment in segments[processed:]:
-                self._analyze(segment, classifier)
+                self._analyze_safely(segment, classifier)
                 processed += 1
                 analyzed = segment.end
                 if self.cancel.is_set() and not stopping:
@@ -290,8 +294,10 @@ class LiveSession:
                 self._marked.append(self._requests.popleft() - chat.origin)
             self._refresh_settings(database)
             # Ручные клипы идут первыми: автоматические не должны их повторить.
-            self._make_manual(segments[:processed], analyzed, chat, database, final)
-            self._make_clips(segments[:processed], analyzed, chat, database, final)
+            # Только то, что ещё на диске: за сутки эфира сегментов набираются тысячи.
+            kept = segments[self._removed:processed]
+            self._make_manual(kept, analyzed, chat, database, final)
+            self._make_clips(kept, analyzed, chat, database, final)
             self._cleanup(segments[:processed], analyzed)
             self.on_status(LiveStatus(
                 recorded=segments[-1].end if segments else 0.0,
@@ -320,6 +326,21 @@ class LiveSession:
         loudness, voice, sounds = extract_audio(self.ffmpeg, info, idle, classifier=classifier)
         motion = extract_motion(self.ffmpeg, info, idle)
         self.history.append(segment, loudness, voice, sounds, motion)
+
+    def _analyze_safely(self, segment: Segment, classifier) -> None:
+        """Один нечитаемый кусок записи не должен останавливать эфир."""
+        try:
+            self._analyze(segment, classifier)
+        except Exception:
+            self._broken += 1
+            if self._broken >= MAX_BROKEN:
+                raise
+            log.exception("Сегмент %s пропущен", segment.path.name)
+            # На его месте тишина, чтобы время остальных не сдвинулось.
+            silence = [{"laugh": 0.0, "shout": 0.0, "speech": 0.0}] if classifier else []
+            self.history.append(segment, [-100.0], [0.0], silence, [0.0])
+        else:
+            self._broken = 0
 
     def _refresh_settings(self, database) -> None:
         before = self.settings
@@ -450,9 +471,10 @@ class LiveSession:
             ))
             if liked is not None:  # нажатие само по себе означает «интересно»
                 database.set_feedback(clip_id, liked)
-        except MediaError as error:
+        except (MediaError, OSError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as error:
             # Один неудачный клип не должен останавливать анализ эфира.
-            log.error("Клип не создан: %s", error)
+            log.exception("Клип не создан")
             self.report.message = f"Часть клипов не создана: {error}"
             return
         finally:
@@ -484,6 +506,12 @@ class LiveSession:
         return str(target)
 
     def _cleanup(self, segments, analyzed: float) -> None:
-        for segment in segments:
-            if segment.end < analyzed - KEEP_SECONDS:
+        while self._removed < len(segments):
+            segment = segments[self._removed]
+            if segment.end >= analyzed - KEEP_SECONDS:
+                break
+            try:
                 segment.path.unlink(missing_ok=True)
+            except OSError as error:  # занят: удалится вместе с буфером после эфира
+                log.warning("Сегмент не удалён: %s", error)
+            self._removed += 1
