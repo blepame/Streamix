@@ -10,7 +10,7 @@
   #define AppId "{{7B1E4C52-6A0F-4E5B-9C57-2D4F1A9E8B31}"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.4.8"
+  #define AppVersion "0.4.9"
 #endif
 #define Product "Streamix"
 #define ProductExe "Streamix.exe"
