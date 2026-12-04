@@ -24,7 +24,7 @@ from streamix.pipeline import SavedClip, process_video
 from streamix.ui import workers
 from streamix.ui.feedback import Rating
 from streamix.ui.live_panel import LivePanel
-from streamix.ui.pages.common import Page, card, label
+from streamix.ui.pages.common import EmptyHint, Page, card, label
 
 log = logging.getLogger(__name__)
 
@@ -118,6 +118,7 @@ class AnalysisPage(Page):
         self.table.cellDoubleClicked.connect(
             lambda row, _: self._open(Path(self.table.item(row, 0).toolTip()))
         )
+        EmptyHint(self.table, "Здесь появятся клипы: выберите видеофайл или запустите эфир.")
         auto_layout.addWidget(self.table)
         self.body.addWidget(auto_card)
 

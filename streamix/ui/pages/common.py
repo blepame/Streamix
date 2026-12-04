@@ -1,4 +1,5 @@
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
+from shiboken6 import isValid
 from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 
@@ -18,6 +19,37 @@ def card() -> tuple[QFrame, QVBoxLayout]:
     layout.setContentsMargins(16, 14, 16, 14)
     layout.setSpacing(8)
     return frame, layout
+
+
+class EmptyHint(QObject):
+    """Подсказка посреди списка или таблицы, пока в них ничего нет."""
+
+    def __init__(self, view, text: str):
+        super().__init__(view)
+        self.view = view
+        self.label = label(text, "empty")
+        self.label.setParent(view.viewport())
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        model = view.model()
+        for signal in (model.rowsInserted, model.rowsRemoved, model.modelReset):
+            signal.connect(self.update)
+        view.viewport().installEventFilter(self)
+        self.update()
+
+    def set_text(self, text: str) -> None:
+        self.label.setText(text)
+
+    def update(self, *_) -> None:
+        if not isValid(self.view):  # окно закрывается, список уже удалён
+            return
+        self.label.setGeometry(self.view.viewport().rect().adjusted(24, 0, -24, 0))
+        self.label.setVisible(self.view.model().rowCount() == 0)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize:
+            self.update()
+        return False
 
 
 class Page(QWidget):

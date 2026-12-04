@@ -71,7 +71,7 @@ def make_thumbnail(ffmpeg: str, video: Path, duration: float, library_root: str)
     # Видеодорожка бывает короче звуковой: тогда берём первый кадр.
     for moment in (duration * 0.4, 0.0):
         command = [ffmpeg, "-y", "-v", "error", "-ss", f"{moment:.3f}", "-i", str(video),
-                   "-frames:v", "1", "-vf", "scale=108:192", str(target)]
+                   "-frames:v", "1", "-vf", "scale=360:640", str(target)]
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.unlink(missing_ok=True)

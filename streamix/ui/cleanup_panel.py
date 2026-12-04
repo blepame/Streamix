@@ -74,7 +74,7 @@ class CleanupPanel:
         self.settings, self.database = settings, database
         self.is_busy, self.parent = is_busy, parent
         self.frame, layout = card()
-        layout.addWidget(label("Очистка"))
+        layout.addWidget(label("Очистка", "heading"))
         layout.addWidget(label(
             "Кэш — остатки записи эфира, недописанные файлы, миниатюры и исходники "
             "удалённых клипов.", "muted"

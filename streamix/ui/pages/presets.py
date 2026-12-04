@@ -16,7 +16,7 @@ from streamix.clips.presets import (
 from streamix.core.settings import LIMITS, SettingsManager
 from streamix.ui.compose import Placement
 from streamix.ui.frame_controls import FrameControls
-from streamix.ui.pages.common import Page, card, label
+from streamix.ui.pages.common import EmptyHint, Page, card, label
 from streamix.ui.preview import Preview
 
 log = logging.getLogger(__name__)
@@ -118,6 +118,7 @@ class PresetsPage(Page):
         row.addWidget(add)
         layout.addLayout(row)
         self.bound_list = QListWidget()
+        EmptyHint(self.bound_list, "Пока никто не привязан: введите ник выше и нажмите «Привязать».")
         layout.addWidget(self.bound_list)
         row = QHBoxLayout()
         unbind = QPushButton("Убрать привязку")

@@ -128,7 +128,7 @@ class EditorTest(unittest.TestCase):
         self.assertIn("✓", window.analysis.table.cellWidget(0, 5).no.text())
         window.navigation.setCurrentRow(2)
         library = window.stack.currentWidget().widget()
-        library.table.cellWidget(0, 4).yes.click()
+        library.grid.card(0).rating.yes.click()
         window.navigation.setCurrentRow(1)
         self.assertIn("✓", window.analysis.table.cellWidget(0, 5).yes.text())
         self.assertNotIn("✓", window.analysis.table.cellWidget(0, 5).no.text())

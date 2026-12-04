@@ -10,6 +10,7 @@ from streamix.core.database import Database
 from streamix.core.settings import SettingsManager
 from streamix.core.twitch_url import parse_channels
 from streamix.ui import workers
+from streamix.ui.live_cards import LiveCards
 from streamix.ui.pages.common import Page, card, label
 from streamix.ui.streams import StreamList
 
@@ -58,6 +59,9 @@ class DashboardPage(Page):
         )
         self.body.addWidget(start_card)
 
+        self.live_cards = LiveCards()
+        self.body.addWidget(self.live_cards)
+
         stats = QHBoxLayout()
         self.clip_count = self._stat(stats, "Клипов в библиотеке")
         self.free_space = self._stat(stats, "Свободно на диске")
@@ -71,7 +75,7 @@ class DashboardPage(Page):
         self.body.addWidget(self.folder_hint)
 
         self.body.addWidget(label("Последние клипы"))
-        self.empty_hint = label("Клипов пока нет.", "muted")
+        self.empty_hint = label("Клипов пока нет. Вставьте ссылку на эфир или выберите видеофайл выше.", "muted")
         self.body.addWidget(self.empty_hint)
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
