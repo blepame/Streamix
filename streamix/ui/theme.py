@@ -34,8 +34,8 @@ class Theme:
 
 THEMES = {
     "classic": Theme(
-        "Классическая", "#14151a", "#101116", "#1c1e26", "#101116", "#2a2d38", "#2a2d38",
-        "#e6e6ea", "#989aa6", "#6f4fe8", "#ffffff", "#a995ff", "#14151a",
+        "Классическая", "#161616", "#0e0e0e", "#1e1e1e", "#111111", "#2c2c2c", "#323232",
+        "#eeeeee", "#9e9e9e", "#f2f2f2", "#111111", "#bdbdbd", "#111111",
     ),
     "cyberpunk": Theme(
         "Киберпанк", "#171717", "#101010", "#1f2a25", "#121212", "#365447", "#365447",
@@ -56,6 +56,10 @@ THEMES = {
     "volleyball": Theme(
         "Волейбол", "#cad3e6", "#1c4bbc", "#e7ecf6", "#f7f9fd", "#b4c1dc", "#8fa2cb",
         "#0f1f45", "#43517a", "#1c4bbc", "#ffffff", "#82be3b", "#0f1f45",
+    ),
+    "mono": Theme(
+        "Черно-белая", "#ffffff", "#f0f0f0", "#ffffff", "#ffffff", "#e6e6e6", "#bdbdbd",
+        "#000000", "#555555", "#000000", "#ffffff", "#000000", "#ffffff",
     ),
 }
 DEFAULT_THEME = "classic"
@@ -83,6 +87,12 @@ def chevron(way: str, name: str) -> str:
     return (ASSETS / f"chevron_{way}_{name}.png").as_posix()
 
 
+def nav_colors(name: str) -> tuple[str, str]:
+    """(цвет пунктов боковой панели, цвет выбранного пункта)."""
+    t = THEMES.get(name, THEMES[DEFAULT_THEME])
+    return readable_on(t.sidebar, t.text, "#ffffff", "#171717"), t.on_accent
+
+
 def stylesheet(name: str) -> str:
     t = THEMES[name]
     down, up = chevron("down", name), chevron("up", name)
@@ -102,6 +112,11 @@ QListWidget#nav::item {{ padding: 10px 14px; border-radius: 2px; margin-bottom: 
 QListWidget#nav::item:selected {{ background: {t.accent}; color: {t.on_accent}; }}
 QListWidget#nav::item:hover:!selected {{ border: 1px solid {t.muted}; }}
 QWidget#navIndicator {{ background: {indicator}; }}
+QWidget#brand {{ background: {t.sidebar}; }}
+QLabel#brandName {{ color: {sidebar_text}; font-size: 14pt; font-weight: 600; }}
+QLabel#heading {{ font-size: 12pt; font-weight: 600; }}
+QLabel#number {{ font-size: 14pt; font-weight: 600; }}
+QLabel#empty {{ color: {t.muted}; background: transparent; }}
 QWidget#versionBox {{ background: {t.sidebar}; }}
 QLabel#versionText {{ color: {sidebar_text}; font-weight: 600; }}
 QLabel#versionState {{ color: {sidebar_text}; font-size: 9pt; }}
@@ -179,6 +194,19 @@ QHeaderView::section {{ background: {t.surface}; color: {t.text}; border: none;
 QProgressBar {{ background: {t.field}; border: 1px solid {t.border}; border-radius: 2px;
     text-align: center; color: {t.text}; min-height: 16px; }}
 QProgressBar::chunk {{ background: {t.button}; border-radius: 1px; }}
+QListWidget#clips {{ background: {t.field}; border: 1px solid {t.border}; border-radius: 2px;
+    outline: none; }}
+QListWidget#clips::item {{ background: {t.surface}; border: 2px solid {t.surface};
+    border-radius: 3px; }}
+QListWidget#clips::item:hover {{ border-color: {t.muted}; }}
+QListWidget#clips::item:selected {{ background: {t.surface}; border-color: {t.accent}; }}
+QLabel#thumb {{ background: {t.field}; color: {t.muted}; }}
+QLabel#badge {{ padding: 2px 8px; border-radius: 2px; font-weight: 600; }}
+QLabel#badge[level="high"] {{ background: #1f7a49; color: #ffffff; }}
+QLabel#badge[level="normal"] {{ background: #e0a526; color: #171717; }}
+QLabel#badge[level="low"] {{ background: #5d6068; color: #ffffff; }}
+QLabel#badge[level="warning"] {{ background: #e0a526; color: #171717; }}
+QLabel#badge[level="failed"] {{ background: #a33340; color: #ffffff; }}
 """
 
 

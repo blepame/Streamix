@@ -43,6 +43,7 @@ class SettingsPage(Page):
         self.settings = settings
 
         look, look_layout = card()
+        look_layout.addWidget(label("Вид", "heading"))
         look_form = QFormLayout()
         look_layout.addLayout(look_form)
         self.theme_box = QComboBox()
@@ -59,58 +60,58 @@ class SettingsPage(Page):
         self.performance_box.toggled.connect(self._change_performance)
         look_form.addRow("Производительный режим", self.performance_box)
         self.body.addWidget(look)
-        self._add_updates()
 
-        frame, layout = card()
-        form = QFormLayout()
-        form.setSpacing(10)
-        layout.addLayout(form)
+        clips_card, clips = self._group("Клипы")
+        select_card, select = self._group("Отбор")
+        extra_card, extra = self._group("Дополнительно")
 
-        self.library_edit = self._folder_row(form, "Папка сохранения")
+        self.library_edit = self._folder_row(clips, "Папка сохранения")
         self.numbers = {}
         for key, title, suffix in NUMBER_FIELDS:
             box = QSpinBox()
             box.setRange(*LIMITS[key])
             box.setSuffix(suffix)
             self.numbers[key] = box
-            form.addRow(title, box)
+            (select if key == "interest_threshold" else clips).addRow(title, box)
         self.encoder_box = QComboBox()
         for value, title in ENCODER_LABELS:
             self.encoder_box.addItem(title, value)
-        form.addRow("Кодирование видео", self.encoder_box)
+        clips.addRow("Кодирование видео", self.encoder_box)
         self.scoring_box = QComboBox()
         self.scoring_box.addItem("Обычная", "classic")
         self.scoring_box.addItem("Новая: речь, движение и смех в чате (проверяется)", "new")
-        form.addRow("Формула отбора", self.scoring_box)
-        self.ffmpeg_edit = self._folder_row(form, "Папка FFmpeg (пусто — найти самому)")
+        select.addRow("Формула отбора", self.scoring_box)
+        self.ffmpeg_edit = self._folder_row(extra, "Папка FFmpeg (пусто — найти самому)")
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
         self.keep_sources.setToolTip("Примерно 20–40 МБ на клип в папке .sources")
-        form.addRow("Редактор клипов", self.keep_sources)
+        clips.addRow("Редактор клипов", self.keep_sources)
         self.require_evidence = QCheckBox("Только при смехе, крике или реакции чата")
         self.require_evidence.setToolTip(
             "Без галочки клипом станет и просто громкий момент: клипов больше, но случайных тоже."
         )
-        form.addRow("Отбор клипов", self.require_evidence)
+        select.addRow("Нужны доказательства", self.require_evidence)
         self.per_streamer = QCheckBox("Отдельная настройка для каждого стримера (экспериментально)")
         self.per_streamer.setToolTip(
             "Учится по вашим «Да» и «Нет» отдельно по каждому стримеру: нужно от 30 оценок, "
             "хотя бы по 8 каждого вида. Пока их мало, действует общая настройка. "
             "Прогресс виден в списке клипов, если выбрать папку стримера."
         )
-        form.addRow("Обучение", self.per_streamer)
+        select.addRow("Обучение", self.per_streamer)
         self.save_links = QCheckBox("Запоминать вставленные ссылки на стримы")
         self.save_links.setToolTip("Ссылки появятся снова при следующем запуске программы.")
-        form.addRow("Сохранение ссылок", self.save_links)
+        extra.addRow("Сохранение ссылок", self.save_links)
         self.speech_text = QCheckBox("Расшифровывать речь клипов (бета, скачает модель ≈ 490 МБ)")
         self.speech_text.setToolTip(
             "Модель Whisper работает на этом компьютере, звук никуда не отправляется. "
             "Текст попадает в отчёт для разработчика, в нём могут быть имена из речи. "
             "На отбор клипов пока не влияет."
         )
-        form.addRow("Речь", self.speech_text)
+        extra.addRow("Речь", self.speech_text)
         self.speech_status = label("", "muted")
-        form.addRow("", self.speech_status)
-        self.body.addWidget(frame)
+        extra.addRow("", self.speech_status)
+        for group in (clips_card, select_card, extra_card):
+            self.body.addWidget(group)
+        self._add_updates()
 
         self.status = label("Изменения сохраняются автоматически.", "muted")
         self.body.addWidget(self.status)
@@ -121,9 +122,18 @@ class SettingsPage(Page):
         self.load()
         self._connect_autosave()
 
+    def _group(self, title: str):
+        """Карточка с заголовком и формой внутри."""
+        frame, layout = card()
+        layout.addWidget(label(title, "heading"))
+        form = QFormLayout()
+        form.setSpacing(10)
+        layout.addLayout(form)
+        return frame, form
+
     def _add_updates(self) -> None:
         frame, layout = card()
-        layout.addWidget(label(f"Обновления · установлена версия {__version__}"))
+        layout.addWidget(label(f"Обновления · установлена версия {__version__}", "heading"))
         row = QHBoxLayout()
         self.update_box = QCheckBox("Проверять при запуске")
         self.update_box.setChecked(self.settings.current.check_updates)

@@ -100,8 +100,8 @@ class ServiceTest(Base):
         self.addCleanup(window.close)
         page = window.library_page
         page.refresh()
-        page.table.selectRow(0)
-        self.assertIn("что он сделал", page.table.item(0, 0).toolTip())
+        page.grid.setCurrentRow(0)
+        self.assertIn("что он сделал", page.grid.item(0).toolTip())
         self.assertEqual(page._selected(), (clip_id, self.folder / "clip.mp4"))
 
     def test_clips_are_transcribed_while_enabled(self):

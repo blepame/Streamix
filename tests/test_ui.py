@@ -47,22 +47,22 @@ class MainWindowTest(unittest.TestCase):
             ))
             window.navigation.setCurrentRow(2)
             library = window.stack.currentWidget().widget()
-            rating = library.table.cellWidget(0, 4)
+            rating = library.grid.card(0).rating
             rating.yes.click()
             self.assertEqual(database.feedback(clip_id), (True, ()))
             self.assertIn("✓", rating.yes.text())
             self.assertIn("клипов 1", library.stats.text())
             library.search.setText("нет такого")
-            self.assertEqual(library.table.rowCount(), 0)
+            self.assertEqual(library.grid.count(), 0)
             library.search.setText("sky_001")
-            self.assertEqual(library.table.rowCount(), 1)
-            library.table.selectRow(0)
+            self.assertEqual(library.grid.count(), 1)
+            library.grid.setCurrentRow(0)
             library.rename_to(clip_id, root / "a.mp4", "Лучший момент")
             self.assertTrue((root / "Лучший момент.mp4").exists())
             library.search.setText("")
-            self.assertTrue(library.table.item(0, 0).text().startswith("Лучший момент"))
+            self.assertTrue(library.grid.card(0).title.full.startswith("Лучший момент"))
             # Новый клип появляется в открытом списке сам, выбранная строка остаётся.
-            library.table.selectRow(0)
+            library.grid.setCurrentRow(0)
             (root / "new.mp4").write_bytes(b"x")
             database.add_clip(NewClip(
                 streamer="Sky", title="Новый", file_path=str(root / "new.mp4"),
@@ -71,11 +71,11 @@ class MainWindowTest(unittest.TestCase):
             ))
             window.analysis.clip_added.emit()
             started = time.time()
-            while library.table.rowCount() != 2:
+            while library.grid.count() != 2:
                 self.assertLess(time.time() - started, 5)
                 app.processEvents()
                 time.sleep(0.02)
-            selected = library.table.item(library.table.currentRow(), 0).text()
+            selected = library.grid.card(library.grid.currentRow()).title.full
             self.assertTrue(selected.startswith("Лучший момент"), selected)
 
             dialog = ReasonsDialog(("silent",), window)

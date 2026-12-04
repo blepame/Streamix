@@ -2,8 +2,10 @@
 
 import logging
 
-from PySide6.QtCore import QByteArray, QSize, QThreadPool, QTimer
+from PySide6.QtCore import QByteArray, QSize, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QLabel,
     QHBoxLayout, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -20,6 +22,8 @@ from streamix.ui.pages.settings import SettingsPage
 from streamix.ui.speech import SpeechService
 from streamix.ui.updater import Updater
 from streamix.ui.version_box import VersionBox
+from streamix.ui import nav_icons
+from streamix.ui.theme import ASSETS, nav_colors
 
 log = logging.getLogger(__name__)
 
@@ -74,12 +78,32 @@ class MainWindow(QMainWindow):
         column = QVBoxLayout(sidebar)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
+        brand = QWidget()
+        brand.setObjectName("brand")
+        brand.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        top = QHBoxLayout(brand)
+        top.setContentsMargins(16, 16, 16, 8)
+        top.setSpacing(10)
+        logo = QLabel()
+        picture = QPixmap(str(ASSETS / "icon.png")).scaled(
+            64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        picture.setDevicePixelRatio(2)
+        logo.setPixmap(picture)
+        top.addWidget(logo)
+        name = QLabel(APP_NAME)
+        name.setObjectName("brandName")
+        top.addWidget(name, 1)
+        column.addWidget(brand)
         column.addWidget(self.navigation, 1)
         column.addWidget(self.version_box)
         layout.addWidget(sidebar)
         layout.addWidget(self.stack, 1)
         self.setCentralWidget(central)
 
+        self.navigation.setIconSize(QSize(nav_icons.SIZE, nav_icons.SIZE))
+        self._paint_icons()
+        self.settings_page.theme_box.currentIndexChanged.connect(lambda _: self._paint_icons())
         self.nav_indicator = NavIndicator(self.navigation)
         self.navigation.currentRowChanged.connect(self._show_page)
         self.dashboard.open_settings.connect(
@@ -90,6 +114,8 @@ class MainWindow(QMainWindow):
         self.analysis.live_changed.connect(self.dashboard.set_live)
         self.analysis.stop_state.connect(self.dashboard.set_stop_state)
         self.dashboard.stop_analysis.connect(self.analysis.stop)
+        self.analysis.live.streams_changed.connect(self.dashboard.live_cards.show_streams)
+        self.dashboard.live_cards.stop_requested.connect(self.analysis.live.stop_channel)
         self._link_streams(self.dashboard.streams, self.analysis.live.streams)
         self._restore_links()
         self.speech = SpeechService(database.path, settings)
@@ -110,6 +136,11 @@ class MainWindow(QMainWindow):
         if settings.current.window_geometry:
             geometry = QByteArray.fromBase64(settings.current.window_geometry.encode("ascii", "ignore"))
             self.restoreGeometry(geometry)
+
+    def _paint_icons(self) -> None:
+        normal, selected = nav_colors(self.settings_page.theme_box.currentData())
+        for number in range(self.navigation.count()):
+            self.navigation.item(number).setIcon(nav_icons.icon(number, normal, selected))
 
     def _restore_links(self) -> None:
         """Возвращает сохранённые ссылки и дальше запоминает изменения, если это включено."""

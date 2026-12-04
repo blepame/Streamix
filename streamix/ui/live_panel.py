@@ -19,6 +19,7 @@ from streamix.live import RENDER_SLOTS, LiveReport, LiveSession, LiveStatus
 from streamix.sources.chat import ChatReader
 from streamix.sources.twitch import open_stream
 from streamix.ui import hotkey, workers
+from streamix.ui.live_cards import StreamState
 from streamix.ui.pages.common import label
 from streamix.ui.streams import StreamList, StreamRow
 
@@ -59,6 +60,8 @@ class _Run(QObject):
         self.task: workers.Task | None = None
         self.active = True
         self.broken = False  # эфир не удалось анализировать
+        self.last: LiveStatus | None = None
+        self.message = ""  # итог или причина ошибки, для карточки на «Доске»
         self.saved = 0
         self.status.connect(self.show_status)
         self.clip.connect(self.add_clip)
@@ -66,6 +69,8 @@ class _Run(QObject):
     def show_status(self, status: LiveStatus) -> None:
         if not self.active or self.cancel.is_set():
             return
+        self.last = status
+        self.panel.show_streams()
         self.row.set_status(
             f"{self.channel}: в эфире · записано {format_time(status.recorded)}, "
             f"разобрано {format_time(status.analyzed)} · событий: {status.events}, "
@@ -76,6 +81,17 @@ class _Run(QObject):
     def add_clip(self, saved) -> None:
         self.saved += 1
         self.panel.clip.emit(saved)
+        self.panel.show_streams()
+
+    def state(self) -> StreamState:
+        if not self.active:
+            name = "failed" if self.broken else "done"
+        elif self.cancel.is_set():
+            name = "stopping"
+        else:
+            name = "live" if self.last else "connecting"
+        recorded, analyzed = (self.last.recorded, self.last.analyzed) if self.last else (0.0, 0.0)
+        return StreamState(self.channel, name, recorded, analyzed, self.saved, self.message)
 
     def stop(self) -> None:
         if not self.active or self.cancel.is_set():
@@ -85,14 +101,17 @@ class _Run(QObject):
         self.row.stop_button.setText("Останавливаю…")
         self.row.set_status(f"{self.channel}: останавливаю, дописываю начатый клип…")
         self.panel.changed.emit()
+        self.panel.show_streams()
 
     def done(self, report: LiveReport) -> None:
         head = "остановлено" if report.stopped_by_user else "анализ завершён"
         self.saved = report.saved
+        self.message = report.message
         self._finish(f"{self.channel}: {head}. Сохранено клипов: {report.saved}. {report.message}")
 
     def failed(self, message: str) -> None:
         self.broken = True
+        self.message = message
         self._finish(f"{self.channel}: {message}")
 
     def _finish(self, text: str) -> None:
@@ -108,6 +127,7 @@ class LivePanel(QFrame):
     changed = Signal()       # эфиры запущены, останавливаются или закончились
     finished = Signal(str)   # закончились все; текст — общий итог
     clip = Signal(object)
+    streams_changed = Signal(list)  # StreamState каждого эфира
 
     def __init__(
         self, settings: SettingsManager, database_path: Path, look: Callable,
@@ -211,6 +231,7 @@ class LivePanel(QFrame):
             self._launch(run, ffmpeg, ffprobe, current)
         self.cut_target.setVisible(len(self.runs) > 1)
         self.changed.emit()
+        self.show_streams()
         if self._hotkey.register(int(self.window().winId())):
             where = " Относится к выбранному эфиру." if len(self.runs) > 1 else ""
             self.cut_info.setText(f"Горячая клавиша: {hotkey.TITLE} (работает и в браузере).{where}")
@@ -244,11 +265,20 @@ class LivePanel(QFrame):
             if run.row is row:
                 run.stop()
 
+    def show_streams(self) -> None:
+        self.streams_changed.emit([run.state() for run in self.runs])
+
+    def stop_channel(self, channel: str) -> None:
+        for run in self.runs:
+            if run.channel == channel:
+                run.stop()
+
     def stop_all(self) -> None:
         for run in self.runs:
             run.stop()
 
     def run_finished(self, run: _Run) -> None:
+        self.show_streams()
         index = self.cut_target.findText(run.channel)
         if index >= 0:
             self.cut_target.removeItem(index)

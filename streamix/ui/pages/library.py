@@ -1,18 +1,16 @@
 """Библиотека: папки стримеров и дат, поиск, фильтры, статистика, оценка клипов."""
 
 import collections
-import json
 import logging
 import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QFile, QSize, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QFile, QStandardPaths, Qt, QTimer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
+    QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox,
+    QPushButton, QTreeWidget, QTreeWidgetItem,
 )
 
 from streamix import library
@@ -24,39 +22,16 @@ from streamix.core.database import Database
 from streamix.core.environment import find_tool, format_size
 from streamix.core.paths import AppPaths
 from streamix.core.settings import SettingsManager
-from streamix.detection.events import reasons_from_features
 from streamix.media.probe import probe
 from streamix.report import build_report
 from streamix.ui import workers
 from streamix.ui.editor import ClipEditor, unavailable_reason
 from streamix.detection.calibration import REASONS, describe
-from streamix.ui.feedback import Rating
-from streamix.ui.pages.common import Page, label
+from streamix.ui.clip_grid import ID_ROLE, PATH_ROLE, ClipGrid
+from streamix.ui.pages.common import EmptyHint, Page, label
 from streamix.ui.viewer import ClipViewer
 
 log = logging.getLogger(__name__)
-
-COLUMNS = ("Клип", "Интерес", "Длина", "Размер", "Правдива?")
-RATING_COLUMN = len(COLUMNS) - 1
-
-
-def _why(clip) -> str:
-    """Третья строка клипа: из-за чего программа его выбрала."""
-    reasons = reasons_from_features(json.loads(clip["features"] or "{}"))
-    return "\nВыбран за: " + ", ".join(reasons) if reasons else ""
-
-
-# Путь хранится отдельно: подсказка — это текст для человека, в ней бывает и речь клипа.
-PATH_ROLE = Qt.ItemDataRole.UserRole + 1
-
-
-def _said(clip, limit: int = 90) -> str:
-    """Начало расшифровки речи, если она есть."""
-    text = clip["transcript"] or ""
-    if not text:
-        return ""
-    return "\nРечь: " + (text if len(text) <= limit else text[:limit].rstrip() + "…")
-
 
 class LibraryPage(Page):
     def __init__(self, database: Database, settings: SettingsManager, presets: PresetManager):
@@ -76,16 +51,6 @@ class LibraryPage(Page):
         ))
         self.calibration = label("", "muted")
         self.body.addWidget(self.calibration)
-        report_button = QPushButton("Собрать отчёт для разработчика…")
-        report_button.setToolTip(
-            "Оценки, сигналы и журнал без видео, путей, ников и имени пользователя"
-        )
-        report_button.clicked.connect(self.save_report)
-        report_row = QHBoxLayout()
-        report_row.addWidget(report_button)
-        report_row.addStretch()
-        self.body.addLayout(report_row)
-
         filters = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setPlaceholderText("Поиск по названию, стримеру, дате")
@@ -113,29 +78,18 @@ class LibraryPage(Page):
         self.tree.setFixedWidth(190)
         self.tree.currentItemChanged.connect(lambda *_: (self._summary(), self._fill()))
         columns.addWidget(self.tree)
-        self.table = QTableWidget(0, len(COLUMNS))
-        self.table.setHorizontalHeaderLabels(COLUMNS)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(RATING_COLUMN, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(RATING_COLUMN, 150)
-        self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(72)
-        self.table.setIconSize(QSize(36, 64))
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setMinimumHeight(380)
-        self.table.cellDoubleClicked.connect(lambda *_: self.view())
-        columns.addWidget(self.table, 1)
+        self.grid = ClipGrid(database)
+        self.grid.itemDoubleClicked.connect(lambda *_: self.view())
+        self.grid.rated.connect(self._summary)
+        self.empty = EmptyHint(self.grid, "")
+        columns.addWidget(self.grid, 1)
         self.body.addLayout(columns, 1)
 
         self.stats = label("", "muted")
         self.body.addWidget(self.stats)
         buttons = QHBoxLayout()
         for title, handler in (
-            ("Смотреть", self.view), ("Редактировать", self.edit_clip), ("Открыть в проигрывателе", self.open_external),
+            ("Смотреть", self.view), ("Редактировать", self.edit_clip), ("В проигрывателе", self.open_external),
             ("Открыть папку", self.open_folder), ("Переименовать…", self.rename),
             ("Удалить…", self.delete),
         ):
@@ -144,9 +98,18 @@ class LibraryPage(Page):
             buttons.addWidget(button)
         buttons.addStretch()
         self.body.addLayout(buttons)
-        self.banner_button = QPushButton("Сделать копию выбранного клипа с баннером")
+        extra = QHBoxLayout()
+        self.banner_button = QPushButton("Копия выбранного клипа с баннером")
         self.banner_button.clicked.connect(self.add_banner)
-        self.body.addWidget(self.banner_button)
+        extra.addWidget(self.banner_button)
+        extra.addStretch()
+        report_button = QPushButton("Отчёт для разработчика…")
+        report_button.setToolTip(
+            "Оценки, сигналы и журнал без видео, путей, ников и имени пользователя"
+        )
+        report_button.clicked.connect(self.save_report)
+        extra.addWidget(report_button)
+        self.body.addLayout(extra)
         self.status = label("", "muted")
         self.body.addWidget(self.status)
         self._clips: list = []
@@ -227,35 +190,11 @@ class LibraryPage(Page):
             self._clips, streamer, day, self.category.currentData(), self.search.text(),
             self.sort.currentData(),
         )
-        row = self.table.currentRow()
-        selected = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) if row >= 0 else None
-        scrolled = self.table.verticalScrollBar().value()
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(clips))
-        for row, clip in enumerate(clips):
-            values = (
-                f"{clip['title']}\n{clip['streamer']} · {clip['stream_date']}{_why(clip)}{_said(clip)}",
-                f"{CATEGORY_LABELS[clip['category']]}\n{clip['score']}",
-                f"{clip['duration']:.0f} с", format_size(clip["size_bytes"]),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(clip["file_path"] + _said(clip, 2000) if column == 0 else value)
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, clip["id"])
-                    item.setData(PATH_ROLE, clip["file_path"])
-                    if clip["thumbnail_path"]:
-                        item.setIcon(QIcon(clip["thumbnail_path"]))
-                self.table.setItem(row, column, item)
-            rating = Rating(self.database, clip["id"])
-            rating.saved.connect(self._summary)
-            self.table.setCellWidget(row, RATING_COLUMN, rating)
-            if clip["transcript"]:
-                self.table.setRowHeight(row, 92)  # четвёртая строка с речью
-        for row, clip in enumerate(clips):
-            if clip["id"] == selected:
-                self.table.selectRow(row)
-        self.table.verticalScrollBar().setValue(scrolled)
+        self.empty.set_text(
+            "По этому поиску ничего не нашлось." if self._clips
+            else "Клипов пока нет. Запустите анализ на «Доске»."
+        )
+        self.grid.show_clips(clips)
         self._show_statistics(streamer)
 
     def _show_statistics(self, streamer: str) -> None:
@@ -274,12 +213,11 @@ class LibraryPage(Page):
     # --- действия с выбранным клипом
 
     def _selected(self) -> tuple[int, Path] | None:
-        row = self.table.currentRow()
-        if row < 0:
+        item = self.grid.currentItem()
+        if item is None:
             self.status.setText("Сначала выберите клип в списке.")
             return None
-        item = self.table.item(row, 0)
-        return item.data(Qt.ItemDataRole.UserRole), Path(item.data(PATH_ROLE))
+        return item.data(ID_ROLE), Path(item.data(PATH_ROLE))
 
     def view(self) -> None:
         if chosen := self._selected():
