@@ -55,6 +55,10 @@ MIGRATIONS = (
     """
     ALTER TABLE clips ADD COLUMN transcript TEXT;
     """,
+    """
+    ALTER TABLE clips ADD COLUMN ai_score INTEGER;
+    ALTER TABLE clips ADD COLUMN base_score INTEGER;
+    """,
 )
 
 
@@ -225,7 +229,8 @@ class Database:
         """Все клипы для отчёта, включая те, чьи файлы уже удалены."""
         return self._connection.execute(
             """SELECT streamers.name AS streamer, created_at, score, duration, liked, reasons,
-                   features, metrics, chat, transcript FROM clips JOIN streamers ON streamers.id = streamer_id
+                   features, metrics, chat, transcript,
+                   ai_score, base_score FROM clips JOIN streamers ON streamers.id = streamer_id
                ORDER BY clips.id"""
         ).fetchall()
 
@@ -240,6 +245,30 @@ class Database:
         with self._connection:
             self._connection.execute(
                 "UPDATE clips SET transcript = ? WHERE id = ?", (text, clip_id)
+            )
+
+    def pending_ai(self, since: str) -> list[sqlite3.Row]:
+        """Клипы без оценки ИИ, созданные после включения функции, сначала новые."""
+        return self._connection.execute(
+            """SELECT id, file_path, chat FROM clips
+               WHERE ai_score IS NULL AND ? != '' AND created_at >= ? ORDER BY id DESC""",
+            (since, since),
+        ).fetchall()
+
+    def set_ai_score(self, clip_id: int, ai_score: int) -> None:
+        """Итоговая оценка — среднее между оценкой программы и ИИ."""
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT score, base_score FROM clips WHERE id = ?", (clip_id,)
+            ).fetchone()
+            if row is None:
+                return
+            base = row["score"] if row["base_score"] is None else row["base_score"]
+            score = (base + ai_score + 1) // 2
+            self._connection.execute(
+                """UPDATE clips SET ai_score = ?, base_score = ?, score = ?, category = ?
+                   WHERE id = ?""",
+                (ai_score, base, score, interest_category(score), clip_id),
             )
 
     def clip_files(self) -> list[sqlite3.Row]:

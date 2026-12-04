@@ -1,13 +1,16 @@
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QPushButton, QSpinBox,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QMessageBox,
+    QPushButton, QSpinBox,
 )
 
 from streamix import __version__
+from streamix.analysis import gemini
 from streamix.core import update
 from streamix.core.constants import LISTS_DIR_NAME
 from streamix.core.database import Database
@@ -19,6 +22,15 @@ from streamix.ui.pages.common import Page, card, label
 from streamix.ui.theme import DEFAULT_THEME, THEMES, apply_theme
 
 log = logging.getLogger(__name__)
+
+AI_WARNING = (
+    "Каждый новый клип (уменьшенная копия) и сообщения чата вокруг него будут отправляться "
+    "в Google.\n\nНа бесплатном тарифе Google использует их для улучшения своих продуктов, "
+    "и их могут читать люди. На клипах есть лица и голоса стримеров, в речи и чате могут "
+    "быть имена.\n\nПо правилам Google: только с 18 лет; личные данные на бесплатный тариф "
+    "отправлять нельзя; в ЕС, Великобритании и Швейцарии нужен платный тариф.\n\n"
+    "Включить?"
+)
 
 ENCODER_LABELS = (
     ("auto", "Авто (NVENC, если доступен)"),
@@ -37,10 +49,12 @@ NUMBER_FIELDS = (
 
 class SettingsPage(Page):
     check_updates = Signal()  # нажата кнопка «Проверить обновления»
+    ai_changed = Signal(bool)  # включили или выключили оценку ИИ, заменили ключ
 
     def __init__(self, settings: SettingsManager, database: Database, is_busy):
         super().__init__("Налаштунки")
         self.settings = settings
+        self._key_folder = database.path.parent
 
         look, look_layout = card()
         look_layout.addWidget(label("Вид", "heading"))
@@ -80,6 +94,10 @@ class SettingsPage(Page):
         self.scoring_box = QComboBox()
         self.scoring_box.addItem("Обычная", "classic")
         self.scoring_box.addItem("Новая: речь, движение и смех в чате (проверяется)", "new")
+        self.scoring_box.addItem("Смех в чате: клипы те же, оценка зависит от смеха", "chat")
+        self.scoring_box.setToolTip(
+            "«Смех в чате» действует только на эфирах: у видеофайлов чата нет."
+        )
         select.addRow("Формула отбора", self.scoring_box)
         self.ffmpeg_edit = self._folder_row(extra, "Папка FFmpeg (пусто — найти самому)")
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
@@ -111,6 +129,7 @@ class SettingsPage(Page):
         extra.addRow("", self.speech_status)
         for group in (clips_card, select_card, extra_card):
             self.body.addWidget(group)
+        self._add_ai()
         self._add_updates()
 
         self.status = label("Изменения сохраняются автоматически.", "muted")
@@ -130,6 +149,66 @@ class SettingsPage(Page):
         form.setSpacing(10)
         layout.addLayout(form)
         return frame, form
+
+    def _add_ai(self) -> None:
+        frame, form = self._group("Оценка ИИ (эксперимент)")
+        form.addRow(label(
+            "Google Gemini смотрит новые клипы и поправляет их оценку: среднее между оценкой "
+            "программы и своей. Какие моменты вырезать, он не решает. В проверке на клипах "
+            "одного человека ИИ оказался не точнее простого смеха в чате.", "muted"))
+        self.ai_box = QCheckBox("Отправлять новые клипы на оценку ИИ")
+        self.ai_box.setChecked(self.settings.current.ai_review)
+        self.ai_box.clicked.connect(self._change_ai)  # только щелчок человека, не load()
+        form.addRow("Включить", self.ai_box)
+        row = QHBoxLayout()
+        self.ai_key = QLineEdit()
+        self.ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        row.addWidget(self.ai_key, 1)
+        self.ai_key_button = QPushButton("Сохранить ключ")
+        self.ai_key_button.clicked.connect(self._save_key)
+        row.addWidget(self.ai_key_button)
+        form.addRow("Свой ключ Gemini", row)
+        form.addRow("", label(
+            "Бесплатный ключ: aistudio.google.com/apikey. Оплату не подключайте. Ключ "
+            "хранится зашифрованным на этом компьютере. Пустое поле и «Сохранить ключ» "
+            "удаляют его.", "muted"))
+        self.ai_status = label("", "muted")
+        form.addRow("", self.ai_status)
+        self._show_key_state()
+        self.body.addWidget(frame)
+
+    def _show_key_state(self) -> None:
+        saved = bool(gemini.load_key(self._key_folder))
+        self.ai_key.setPlaceholderText(
+            "Ключ сохранён" if saved else "Вставьте ключ и нажмите «Сохранить ключ»"
+        )
+
+    def _save_key(self) -> None:
+        try:
+            gemini.save_key(self._key_folder, self.ai_key.text())
+        except (OSError, gemini.AiError) as error:
+            log.warning("Ключ ИИ не сохранён: %s", error)
+            self.ai_status.setText(f"Ключ не сохранён: {error}")
+            return
+        self.ai_key.clear()
+        self.ai_status.setText("")
+        self._show_key_state()
+        self.ai_changed.emit(self.settings.current.ai_review)
+
+    def _change_ai(self, on: bool) -> None:
+        if on and QMessageBox.question(
+            self, "Оценка ИИ", AI_WARNING, defaultButton=QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            self.ai_box.setChecked(False)
+            return
+        since = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if on else ""
+        try:
+            self.settings.update(ai_review=on, ai_since=since)
+        except OSError:
+            log.exception("Не удалось запомнить оценку ИИ")
+            self.ai_box.setChecked(self.settings.current.ai_review)
+            return
+        self.ai_changed.emit(on)
 
     def _add_updates(self) -> None:
         frame, layout = card()

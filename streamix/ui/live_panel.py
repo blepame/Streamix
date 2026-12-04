@@ -7,6 +7,7 @@
 import logging
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThreadPool, Signal
@@ -17,7 +18,7 @@ from streamix.core.settings import SettingsManager
 from streamix.core.twitch_url import MAX_STREAMS, parse_channels
 from streamix.live import RENDER_SLOTS, LiveReport, LiveSession, LiveStatus
 from streamix.sources.chat import ChatReader
-from streamix.sources.twitch import open_stream
+from streamix.sources.twitch import TwitchUnavailable, open_stream
 from streamix.ui import hotkey, workers
 from streamix.ui.live_cards import StreamState
 from streamix.ui.pages.common import label
@@ -25,6 +26,7 @@ from streamix.ui.streams import StreamList, StreamRow
 
 log = logging.getLogger(__name__)
 
+WAIT_SECONDS = 60      # как часто проверяется канал, у которого ждём эфир
 NOTE_FROM = 4          # с этого числа эфиров показываем, чего они требуют
 MBIT_PER_STREAM = 8    # эфир 1080p60 берёт примерно 6–8 Мбит/с
 GB_PER_STREAM_HOUR = 1.3  # клипы и исходники при полном лимите клипов, с округлением вверх
@@ -51,6 +53,7 @@ class _Run(QObject):
 
     status = Signal(object)
     clip = Signal(object)
+    waiting_started = Signal()
 
     def __init__(self, panel: "LivePanel", row: StreamRow, channel: str):
         super().__init__(panel)
@@ -63,6 +66,9 @@ class _Run(QObject):
         self.last: LiveStatus | None = None
         self.message = ""  # итог или причина ошибки, для карточки на «Доске»
         self.saved = 0
+        self.before = 0       # клипы прошлых эфиров этого запуска
+        self.waiting = False  # эфира нет, ждём
+        self.waiting_started.connect(self.show_waiting)
         self.status.connect(self.show_status)
         self.clip.connect(self.add_clip)
 
@@ -70,13 +76,23 @@ class _Run(QObject):
         if not self.active or self.cancel.is_set():
             return
         self.last = status
+        self.waiting = False
         self.panel.show_streams()
         self.row.set_status(
             f"{self.channel}: в эфире · записано {format_time(status.recorded)}, "
             f"разобрано {format_time(status.analyzed)} · событий: {status.events}, "
-            f"клипов: {status.clips}\nЗвук: {status.audio} · Изображение: {status.video} · "
+            f"клипов: {self.before + status.clips}\nЗвук: {status.audio} · Изображение: {status.video} · "
             f"Чат: {status.chat}"
         )
+
+    def show_waiting(self) -> None:
+        if not self.active or self.cancel.is_set():
+            return
+        self.waiting, self.last, self.session = True, None, None
+        self.before = self.saved
+        text = f"{self.channel}: жду эфира, проверяю раз в {WAIT_SECONDS} с."
+        self.row.set_status(text + (f" Сохранено клипов: {self.saved}." if self.saved else ""))
+        self.panel.show_streams()
 
     def add_clip(self, saved) -> None:
         self.saved += 1
@@ -89,7 +105,7 @@ class _Run(QObject):
         elif self.cancel.is_set():
             name = "stopping"
         else:
-            name = "live" if self.last else "connecting"
+            name = "live" if self.last else "waiting" if self.waiting else "connecting"
         recorded, analyzed = (self.last.recorded, self.last.analyzed) if self.last else (0.0, 0.0)
         return StreamState(self.channel, name, recorded, analyzed, self.saved, self.message)
 
@@ -99,7 +115,8 @@ class _Run(QObject):
         self.cancel.set()
         self.row.stop_button.setEnabled(False)
         self.row.stop_button.setText("Останавливаю…")
-        self.row.set_status(f"{self.channel}: останавливаю, дописываю начатый клип…")
+        what = " ожидание…" if self.waiting else ", дописываю начатый клип…"
+        self.row.set_status(f"{self.channel}: останавливаю{what}")
         self.panel.changed.emit()
         self.panel.show_streams()
 
@@ -214,6 +231,7 @@ class LivePanel(QFrame):
         if not current.library_root:
             self.info.setText("Сначала выберите папку сохранения в настройках.")
             return
+        wait = self.streams.wait_box.isChecked()
         self.starting.emit()
         self.info.setText(IDLE_NOTE)
         for row in self.streams.rows:
@@ -228,7 +246,7 @@ class LivePanel(QFrame):
             run.row.stop_button.setEnabled(True)
             run.row.stop_button.show()
             self.cut_target.addItem(run.channel)
-            self._launch(run, ffmpeg, ffprobe, current)
+            self._launch(run, ffmpeg, ffprobe, current, wait)
         self.cut_target.setVisible(len(self.runs) > 1)
         self.changed.emit()
         self.show_streams()
@@ -238,12 +256,12 @@ class LivePanel(QFrame):
         else:
             self.cut_info.setText(f"{hotkey.TITLE} занята другой программой, нажимайте кнопку.")
 
-    def _launch(self, run: _Run, ffmpeg: str, ffprobe: str, current) -> None:
+    def _launch(self, run: _Run, ffmpeg: str, ffprobe: str, current, wait: bool) -> None:
         database_path, slots = self.database_path, self._slots
         look = lambda: self._look(run.channel)  # у каждого эфира может быть свой пресет
-        preset = look()[0]
+        first = look()[0]
 
-        def job():
+        def analyze(preset) -> LiveReport:
             stream = open_stream(run.channel)
             if run.cancel.is_set():  # остановили, пока шло подключение
                 stream.close()
@@ -254,6 +272,24 @@ class LivePanel(QFrame):
             )
             run.session = session
             return session.run(stream, ChatReader(run.channel))
+
+        def job():
+            saved, preset = 0, first
+            while True:
+                try:
+                    report = analyze(preset)
+                except TwitchUnavailable:
+                    if not wait:
+                        raise
+                else:
+                    saved += report.saved
+                    if not wait or report.stopped_by_user or run.cancel.is_set():
+                        return replace(report, saved=saved)
+                run.session = None
+                run.waiting_started.emit()
+                if run.cancel.wait(WAIT_SECONDS):
+                    return LiveReport(saved=saved, stopped_by_user=True)
+                preset = look()[0]  # за часы ожидания пресет могли поменять
 
         run.task = workers.Task(job)
         run.task.signals.done.connect(run.done)
@@ -300,7 +336,10 @@ class LivePanel(QFrame):
         channel = self.cut_target.currentText()
         run = next((r for r in self.runs if r.active and r.channel == channel), None)
         if run is None or run.session is None:
-            self.cut_info.setText("Трансляция ещё подключается, нажмите чуть позже.")
+            self.cut_info.setText(
+                "Эфир ещё не начался, вырезать пока нечего." if run is not None and run.waiting
+                else "Трансляция ещё подключается, нажмите чуть позже."
+            )
             return
         run.session.request_manual()
         # Пользователь может смотреть в браузер: подтверждаем звуком.
