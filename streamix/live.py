@@ -29,7 +29,7 @@ from streamix.core.database import Database, NewClip
 from streamix.core.environment import NO_WINDOW, free_space_bytes
 from streamix.core.settings import Settings
 from streamix.detection.calibration import Calibrator, load_calibrator
-from streamix.detection.formula import clip_metrics, rescore
+from streamix.detection.formula import chat_score, clip_metrics, rescore
 from streamix.detection.events import (
     CLIPS_PER_HOUR, Clip, Event, clip_bounds, confirmed, find_events, manual_event,
 )
@@ -454,6 +454,11 @@ class LiveSession:
                             preset, current.encoder, banner=banner)
             total = length + (banner.info.duration if banner else 0)
             source = self._keep_source(joined, target.stem)
+            metrics = {**self.history.metrics(start, end), "mode": current.scoring_mode}
+            # Без сообщений чата смех оценить не по чему: оценка остаётся обычной.
+            if current.scoring_mode == "chat" and self._chat is not None and self._chat.total:
+                metrics["classic_score"] = event.score
+                event = replace(event, score=chat_score(event.score, event.features))
             clip_id = database.add_clip(NewClip(
                 streamer=self.channel, title=target.stem, file_path=str(target),
                 stream_date=day, duration=total, size_bytes=target.stat().st_size,
@@ -462,7 +467,7 @@ class LiveSession:
                 preset_json=json.dumps(asdict(preset), ensure_ascii=False),
                 source_path=source, source_start=offset, source_duration=length,
                 source_owned=source is not None,
-                metrics={**self.history.metrics(start, end), "mode": current.scoring_mode},
+                metrics=metrics,
                 chat=self._chat_around(start, end),
                 banner_info=banner.description() if banner else None,
                 thumbnail_path=make_thumbnail(

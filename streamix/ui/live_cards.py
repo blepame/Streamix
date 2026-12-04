@@ -11,6 +11,7 @@ LAG_SECONDS = 40  # запись идёт кусками по 10 с, меньш�
 COLUMNS = 3
 STATES = {
     "connecting": "Подключаюсь",
+    "waiting": "Жду эфира",
     "live": "В эфире",
     "stopping": "Останавливаю",
     "done": "Завершён",
@@ -87,7 +88,7 @@ class LiveCard(QWidget):
         note = f"Анализ отстаёт на {stream.lag:.0f} с." if stream.lag else stream.message
         self.note.setText(note)
         self.note.setVisible(bool(note))
-        self.stop_button.setVisible(stream.state in ("connecting", "live"))
+        self.stop_button.setVisible(stream.state in ("connecting", "waiting", "live"))
 
 
 class LiveCards(QWidget):

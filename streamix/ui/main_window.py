@@ -19,6 +19,7 @@ from streamix.ui.pages.presets import PresetsPage
 from streamix.ui.pages.dashboard import DashboardPage
 from streamix.ui.pages.library import LibraryPage
 from streamix.ui.pages.settings import SettingsPage
+from streamix.ui.ai_review import AiService
 from streamix.ui.speech import SpeechService
 from streamix.ui.updater import Updater
 from streamix.ui.version_box import VersionBox
@@ -118,12 +119,19 @@ class MainWindow(QMainWindow):
         self.dashboard.live_cards.stop_requested.connect(self.analysis.live.stop_channel)
         self._link_streams(self.dashboard.streams, self.analysis.live.streams)
         self._restore_links()
+        self._link_waiting(self.dashboard.streams.wait_box, self.analysis.live.streams.wait_box)
         self.speech = SpeechService(database.path, settings)
         self.speech.status.connect(self.settings_page.speech_status.setText)
         self.speech.transcribed.connect(self.library_page.schedule_refresh)
         self.settings_page.speech_text.toggled.connect(self.speech.set_enabled)
         if settings.current.speech_text:
             self.speech.set_enabled(True)
+        self.ai = AiService(database.path, settings)
+        self.ai.status.connect(self.settings_page.ai_status.setText)
+        self.ai.scored.connect(self.library_page.schedule_refresh)
+        self.settings_page.ai_changed.connect(self.ai.set_enabled)
+        if settings.current.ai_review:
+            self.ai.set_enabled(True)
         # Списки обновляются сразу, а не только при переходе на вкладку.
         self.analysis.clip_added.connect(self.library_page.schedule_refresh)
         self.analysis.clip_added.connect(self._refresh_dashboard)
@@ -141,6 +149,22 @@ class MainWindow(QMainWindow):
         normal, selected = nav_colors(self.settings_page.theme_box.currentData())
         for number in range(self.navigation.count()):
             self.navigation.item(number).setIcon(nav_icons.icon(number, normal, selected))
+
+    def _link_waiting(self, first, second) -> None:
+        """Галочка «Ждать начала эфира» общая для обеих страниц и запоминается."""
+        def changed(checked: bool) -> None:
+            first.setChecked(checked)
+            second.setChecked(checked)
+            if checked == self.settings.current.wait_stream:
+                return
+            try:
+                self.settings.update(wait_stream=checked)
+            except OSError:
+                log.exception("Не удалось сохранить настройку ожидания эфира")
+
+        changed(self.settings.current.wait_stream)
+        first.toggled.connect(changed)
+        second.toggled.connect(changed)
 
     def _restore_links(self) -> None:
         """Возвращает сохранённые ссылки и дальше запоминает изменения, если это включено."""
@@ -211,6 +235,7 @@ class MainWindow(QMainWindow):
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.updater.shutdown()
         self.speech.shutdown()
+        self.ai.shutdown()
         self.analysis.shutdown()
         self.presets_page.shutdown()
         self.settings_page.shutdown()

@@ -21,7 +21,7 @@ _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 SETTING_NAMES = (
     "interest_threshold", "clip_min_seconds", "clip_max_seconds", "pre_roll_seconds",
     "post_roll_seconds", "encoder", "require_evidence", "scoring_mode",
-    "per_streamer", "speech_text",
+    "per_streamer", "speech_text", "ai_review",
 )
 
 
@@ -51,6 +51,9 @@ def build_report(
             "features": json.loads(row["features"] or "{}"),
             "metrics": json.loads(row["metrics"] or "{}"),
         })
+        if row["ai_score"] is not None:
+            clips[-1]["ai_score"] = row["ai_score"]
+            clips[-1]["base_score"] = row["base_score"]
         if include_chat:
             clips[-1]["chat"] = json.loads(row["chat"] or "[]")
         if settings.speech_text and row["transcript"] is not None:

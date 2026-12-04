@@ -12,7 +12,7 @@ import numpy as np
 from streamix.analysis import HOP
 from streamix.detection.events import Event
 
-MODES = ("classic", "new")
+MODES = ("classic", "new", "chat")
 # Типичное движение исходного кадра: у неудачных клипов 2–8, у удачных 13–25.
 MOTION_LOW, MOTION_HIGH = 6.0, 15.0
 WINDOW_BEFORE, WINDOW_AFTER, WINDOW_MIN = 6.0, 6.0, 20.0
@@ -47,6 +47,14 @@ def new_score(features: dict, metrics: dict) -> int:
              + 0.30 * motion_level(metrics) + 0.15 * get("laugh_max", 0.0)
              + 0.05 * get("chat_reaction_max", 0.0))
     return int(round(100 * min(total, 1.0)))
+
+
+def chat_score(score: int, features: dict) -> int:
+    """Режим «Смех в чате»: оценка тем выше, чем сильнее чат смеялся.
+
+    Применяется к уже отобранным клипам, поэтому на то, какие клипы сохранятся, не влияет.
+    """
+    return int(round(min(max(0.6 * score + 40 * features.get("chat_laugh_max", 0.0), 0), 100)))
 
 
 def new_confirmation(event: Event, metrics: dict) -> bool:

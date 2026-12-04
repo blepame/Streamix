@@ -1,7 +1,7 @@
 """Поля для ссылок на эфиры: одно, кнопкой «+ Добавить стрим» — до MAX_STREAMS."""
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from streamix.core.twitch_url import MAX_STREAMS
 from streamix.ui.pages.common import label
@@ -52,6 +52,12 @@ class StreamList(QWidget):
         self.add_button.clicked.connect(lambda: self.add_row().edit.setFocus())
         row.addWidget(self.add_button)
         row.addStretch()
+        self.wait_box = QCheckBox("Ждать начала эфира")
+        self.wait_box.setToolTip(
+            "Если стример ещё не в эфире, анализ начнётся сам. После конца эфира программа\n"
+            "ждёт следующий, пока не нажмёте «Стоп». Компьютер не должен уходить в сон."
+        )
+        row.addWidget(self.wait_box)
         layout.addLayout(row)
         self.add_row()
 
@@ -112,3 +118,4 @@ class StreamList(QWidget):
             row.edit.setEnabled(not self._locked)
             row.remove_button.setVisible(not self._locked and len(self.rows) > 1)
         self.add_button.setEnabled(not self._locked and len(self.rows) < MAX_STREAMS)
+        self.wait_box.setEnabled(not self._locked)

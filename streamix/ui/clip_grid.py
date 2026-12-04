@@ -75,7 +75,14 @@ class ClipCard(QWidget):
                 Qt.TransformationMode.SmoothTransformation,
             ))
         layout.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignHCenter)
-        self.badge = QLabel(f"{CATEGORY_LABELS[clip['category']]} · {clip['score']}")
+        mark = f"{CATEGORY_LABELS[clip['category']]} · {clip['score']}"
+        if clip["ai_score"] is not None:
+            mark += f" · ИИ {clip['ai_score']}"
+        self.badge = QLabel(mark)
+        if clip["ai_score"] is not None:
+            self.badge.setToolTip(
+                f"Программа: {clip['base_score']}, ИИ: {clip['ai_score']}, итог — среднее."
+            )
         self.badge.setObjectName("badge")
         self.badge.setProperty("level", clip["category"])
         layout.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignLeft)

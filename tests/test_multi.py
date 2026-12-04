@@ -221,6 +221,95 @@ class LivePanelTest(unittest.TestCase):
         self.assertTrue(window.dashboard.start_button.isEnabled())
         self.assertEqual((stop.text(), stop.isEnabled()), ("Остановить анализ", False))
 
+    def _waiting_window(self, open_stream, session):
+        from streamix.ui import live_panel
+        from streamix.ui.main_window import MainWindow
+
+        settings = SettingsManager(self.root / "settings.json")
+        settings.update(library_root=str(self.root / "clips"))
+        database = Database(self.root / "library.db")
+        self.addCleanup(database.close)
+        patches = (
+            mock.patch.object(live_panel, "open_stream", open_stream),
+            mock.patch.object(live_panel, "LiveSession", session),
+            mock.patch.object(live_panel, "ChatReader", lambda channel: None),
+            mock.patch.object(live_panel, "find_tool", lambda *a: "tool"),
+            mock.patch.object(live_panel, "WAIT_SECONDS", 0.05),
+            mock.patch.object(live_panel.hotkey.GlobalHotkey, "register", lambda *a: False),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        window = MainWindow(settings, database)
+        self.addCleanup(window.close)
+        self.addCleanup(window.analysis.live.wait)
+        self.addCleanup(window.analysis.live.stop_all)
+        return window, settings
+
+    def test_waits_for_stream_and_for_the_next_one(self):
+        from streamix.live import LiveReport
+        from streamix.sources.twitch import TwitchUnavailable
+
+        online = threading.Event()
+        sessions = []
+
+        class Stream:
+            def close(self):
+                pass
+
+        def open_stream(channel):
+            if not online.is_set():
+                raise TwitchUnavailable("Трансляция неактивна.")
+            return Stream()
+
+        class Session:
+            def __init__(self, *args):
+                sessions.append(self)
+
+            def run(self, stream, chat):
+                online.clear()  # эфир кончился
+                return LiveReport(saved=2)
+
+        window, settings = self._waiting_window(open_stream, Session)
+        window.dashboard.streams.wait_box.setChecked(True)
+        panel = window.analysis.live
+        self.assertTrue(panel.streams.wait_box.isChecked())
+        self.assertTrue(settings.current.wait_stream)
+        window.dashboard.streams.set_urls(["twitch.tv/later"])
+        window.dashboard.start_button.click()
+        self.assertFalse(panel.streams.wait_box.isEnabled())
+        run = panel.runs[0]
+        self.wait(lambda: run.waiting)
+        self.assertEqual(run.state().state, "waiting")
+        self.assertEqual(sessions, [])
+        panel.cut_button.click()
+        self.assertIn("ещё не начался", panel.cut_info.text())
+
+        online.set()
+        self.wait(lambda: run.saved == 0 and len(sessions) == 1 and run.waiting)
+        online.set()
+        self.wait(lambda: len(sessions) == 2 and run.waiting)
+        self.assertTrue(panel.active)
+
+        panel.runs[0].row.stop_button.click()
+        self.wait(lambda: not panel.active)
+        self.assertIn("остановлено. Сохранено клипов: 4", run.row.status.text())
+        self.assertTrue(panel.streams.wait_box.isEnabled())
+
+    def test_without_waiting_offline_channel_fails_at_once(self):
+        from streamix.sources.twitch import TwitchUnavailable
+
+        def open_stream(channel):
+            raise TwitchUnavailable("Трансляция неактивна.")
+
+        window, settings = self._waiting_window(open_stream, None)
+        self.assertFalse(settings.current.wait_stream)
+        window.dashboard.streams.set_urls(["twitch.tv/offline"])
+        window.dashboard.start_button.click()
+        panel = window.analysis.live
+        self.wait(lambda: not panel.active)
+        self.assertEqual(panel.runs[0].state().state, "failed")
+
     def test_load_is_explained_for_many_streams(self):
         from streamix.ui.live_panel import load_note
 

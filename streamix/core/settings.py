@@ -52,12 +52,15 @@ class Settings:
     theme: str = "classic"
     performance_mode: bool = False  # без анимаций, для слабых компьютеров
     require_evidence: bool = True  # клип только при смехе, крике или реакции чата
-    scoring_mode: str = "classic"  # classic или new (проверяемая формула)
+    scoring_mode: str = "classic"  # classic, new (проверяемая) или chat (смех в чате)
     per_streamer: bool = False  # экспериментально: своя подстройка по оценкам у каждого стримера
     per_streamer_preset: bool = False  # у привязанных стримеров свой пресет 9:16
     streamer_presets: str = ""  # JSON: ник в нижнем регистре -> имя пресета
     local_streamer: str = "Local"
     speech_text: bool = False  # бета: расшифровка речи клипов
+    wait_stream: bool = False  # ждать начала эфира и следующих эфиров, пока не нажат «Стоп»
+    ai_review: bool = False  # эксперимент: новые клипы оценивает ИИ Google (по ключу)
+    ai_since: str = ""        # когда включили (UTC): более старые клипы не отправляются
     save_links: bool = False  # запоминать ссылки на эфиры между запусками
     saved_links: str = ""     # по одной в строке; пусто, пока save_links выключено
     check_updates: bool = True  # спрашивать GitHub о новой версии при запуске
@@ -73,7 +76,7 @@ class Settings:
                 low, high = LIMITS[field.name]
                 value = min(max(value, low), high)
             values[field.name] = value
-        if values["scoring_mode"] not in ("classic", "new"):
+        if values["scoring_mode"] not in ("classic", "new", "chat"):
             values["scoring_mode"] = "classic"
         if values["encoder"] not in ENCODERS:
             values["encoder"] = "auto"
