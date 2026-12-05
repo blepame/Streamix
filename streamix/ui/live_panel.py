@@ -6,6 +6,7 @@
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -27,6 +28,9 @@ from streamix.ui.streams import StreamList, StreamRow
 log = logging.getLogger(__name__)
 
 WAIT_SECONDS = 60      # как часто проверяется канал, у которого ждём эфир
+RECONNECTS = 3         # без ожидания: столько попыток вернуться в прервавшийся эфир
+RECONNECT_SECONDS = 20
+STABLE_SECONDS = 120   # после такой работы попытки считаются заново
 NOTE_FROM = 4          # с этого числа эфиров показываем, чего они требуют
 MBIT_PER_STREAM = 8    # эфир 1080p60 берёт примерно 6–8 Мбит/с
 GB_PER_STREAM_HOUR = 1.3  # клипы и исходники при полном лимите клипов, с округлением вверх
@@ -54,6 +58,7 @@ class _Run(QObject):
     status = Signal(object)
     clip = Signal(object)
     waiting_started = Signal()
+    reconnecting = Signal(int)  # номер попытки
 
     def __init__(self, panel: "LivePanel", row: StreamRow, channel: str):
         super().__init__(panel)
@@ -69,6 +74,7 @@ class _Run(QObject):
         self.before = 0       # клипы прошлых эфиров этого запуска
         self.waiting = False  # эфира нет, ждём
         self.waiting_started.connect(self.show_waiting)
+        self.reconnecting.connect(self.show_reconnecting)
         self.status.connect(self.show_status)
         self.clip.connect(self.add_clip)
 
@@ -86,11 +92,19 @@ class _Run(QObject):
         )
 
     def show_waiting(self) -> None:
+        self._show_pause(f"{self.channel}: жду эфира, проверяю раз в {WAIT_SECONDS} с.")
+
+    def show_reconnecting(self, attempt: int) -> None:
+        self._show_pause(
+            f"{self.channel}: связь с эфиром прервалась или он кончился, "
+            f"переподключаюсь ({attempt} из {RECONNECTS})."
+        )
+
+    def _show_pause(self, text: str) -> None:
         if not self.active or self.cancel.is_set():
             return
         self.waiting, self.last, self.session = True, None, None
         self.before = self.saved
-        text = f"{self.channel}: жду эфира, проверяю раз в {WAIT_SECONDS} с."
         self.row.set_status(text + (f" Сохранено клипов: {self.saved}." if self.saved else ""))
         self.panel.show_streams()
 
@@ -275,21 +289,32 @@ class LivePanel(QFrame):
 
         def job():
             saved, preset = 0, first
+            ended, attempt = None, 0  # отчёт прервавшегося эфира и попытки вернуться
             while True:
+                started = time.monotonic()
                 try:
                     report = analyze(preset)
                 except TwitchUnavailable:
-                    if not wait:
-                        raise
+                    if not wait and ended is None:
+                        raise  # эфира не было с самого начала
                 else:
                     saved += report.saved
-                    if not wait or report.stopped_by_user or run.cancel.is_set():
+                    if report.stopped_by_user or run.cancel.is_set():
                         return replace(report, saved=saved)
+                    if ended is None or time.monotonic() - started >= STABLE_SECONDS:
+                        attempt = 0
+                    ended = report
                 run.session = None
-                run.waiting_started.emit()
-                if run.cancel.wait(WAIT_SECONDS):
+                if wait:
+                    run.waiting_started.emit()
+                elif attempt < RECONNECTS:
+                    attempt += 1
+                    run.reconnecting.emit(attempt)
+                else:
+                    return replace(ended, saved=saved)
+                if run.cancel.wait(WAIT_SECONDS if wait else RECONNECT_SECONDS):
                     return LiveReport(saved=saved, stopped_by_user=True)
-                preset = look()[0]  # за часы ожидания пресет могли поменять
+                preset = look()[0]  # за время паузы пресет могли поменять
 
         run.task = workers.Task(job)
         run.task.signals.done.connect(run.done)

@@ -131,7 +131,8 @@ class AiService(QObject):
                     start, duration = clip["source_start"], clip["source_duration"]
                     if is_ts(source):  # иначе картинка отстанет от звука, см. media/ts.py
                         source = repack(ffmpeg, source, Path(folder) / "source.mp4",
-                                        start + duration, threading.Event())
+                                        start + duration, threading.Event(),
+                                        until=start + duration + 1)  # не весь файл
                     self._shrink(ffmpeg, ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
                                           "-i", str(source)], 640, target)
                     return target.read_bytes()

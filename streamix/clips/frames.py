@@ -35,11 +35,14 @@ def save_frame(ffmpeg: str, video: Path, root: Path, streamer: str) -> Path:
     folder = _folder(root, streamer)
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"{time.time_ns()}.jpg"
-    subprocess.run(
-        [ffmpeg, "-y", "-v", "error", "-i", str(video), "-frames:v", "1",
-         "-vf", "scale=960:-2", "-q:v", "3", str(target)],
+    # Файл пишет сама программа: Python из Microsoft Store подменяет папку AppData только
+    # для себя, и FFmpeg не нашёл бы созданную папку.
+    picture = subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(video), "-frames:v", "1",
+         "-vf", "scale=960:-2", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
         check=True, capture_output=True, timeout=60, creationflags=NO_WINDOW,
-    )
+    ).stdout
+    target.write_bytes(picture)
     for old in frames(root, streamer)[KEEP:]:
         old.unlink(missing_ok=True)
     return target

@@ -150,7 +150,13 @@ class LibraryPage(Page):
         self.calibration.setText(text)
 
     def _rated(self) -> None:
-        self._clips = self.database.existing_clips()  # ответ нужен в статистике
+        # Только ответы: перечитывать все клипы и файлы при каждом «Да / Нет» слишком долго.
+        ratings = self.database.ratings()
+        self._clips = [
+            clip if clip["id"] not in ratings else
+            dict(clip) | dict(zip(("liked", "reasons"), ratings[clip["id"]]))
+            for clip in self._clips
+        ]
         self._summary()
         self._show_statistics(self._folder()[0])
 

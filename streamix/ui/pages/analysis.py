@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from streamix.clips.presets import PresetManager
+from streamix.core import power
 from streamix.clips.exporter import export_clip, free_name
 from streamix.core.database import Database
 from streamix.core.environment import find_tool, format_size
@@ -172,6 +173,7 @@ class AnalysisPage(Page):
         return self._task is not None or self.live.active
 
     def _update_buttons(self) -> None:
+        power.keep_awake(self.busy)
         self.open_button.setEnabled(not self.busy)
         self.live_changed.emit(self.live.active)
         self.live.set_blocked(self._task is not None)

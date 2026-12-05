@@ -52,8 +52,16 @@ def find_tool(name: str, directory: str = "") -> str | None:
     return shutil.which(name)
 
 
+_nvenc_checked: set[str] = set()
+
+
 def nvenc_works(ffmpeg: str) -> bool:
-    """Пробное кодирование: наличие кодека в списке ещё не значит, что он запустится."""
+    """Пробное кодирование: наличие кодека в списке ещё не значит, что он запустится.
+
+    Удача запоминается до закрытия программы, неудача проверяется снова: она бывает временной.
+    """
+    if ffmpeg in _nvenc_checked:
+        return True
     command = [
         ffmpeg, "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "color=size=640x360:duration=0.2",
@@ -63,6 +71,8 @@ def nvenc_works(ffmpeg: str) -> bool:
         result = subprocess.run(command, capture_output=True, timeout=20, creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if result.returncode == 0:
+        _nvenc_checked.add(ffmpeg)
     return result.returncode == 0
 
 
