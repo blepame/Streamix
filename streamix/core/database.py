@@ -289,6 +289,14 @@ class Database:
             return None, ()
         return bool(row["liked"]), tuple(json.loads(row["reasons"] or "[]"))
 
+    def ratings(self) -> dict[int, tuple[int, str]]:
+        """Клип → (ответ, причины) для всех оценённых."""
+        return {
+            row["id"]: (row["liked"], row["reasons"]) for row in self._connection.execute(
+                "SELECT id, liked, reasons FROM clips WHERE liked IS NOT NULL"
+            )
+        }
+
     def answers(self, streamer: str = "") -> list[Answer]:
         """Все ответы или только по клипам одного стримера."""
         rows = self._connection.execute(

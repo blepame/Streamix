@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from streamix.core import update
 from streamix.core.constants import APP_NAME
 from streamix.core.database import Database
+from streamix.core.instance import single_instance
 from streamix.core.logging_setup import setup_logging
 from streamix.core.migrate import migrate_from_store
 from streamix.core.paths import AppPaths
@@ -48,6 +49,12 @@ def run() -> int:
     try:
         paths = AppPaths.default()
         paths.ensure()
+        free, lock = single_instance(paths.data_dir)
+        if not free:
+            QMessageBox.information(
+                None, APP_NAME, "Streamix уже запущен: откройте его на панели задач."
+            )
+            return 0
         setup_logging(paths.log_file)
         if getattr(sys, "frozen", False) and not os.environ.get("STREAMIX_DATA_DIR"):
             moved = migrate_from_store(paths)
@@ -73,3 +80,4 @@ def run() -> int:
         return app.exec()
     finally:
         database.close()
+        lock.unlock()

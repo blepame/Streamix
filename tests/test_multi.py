@@ -310,6 +310,82 @@ class LivePanelTest(unittest.TestCase):
         self.wait(lambda: not panel.active)
         self.assertEqual(panel.runs[0].state().state, "failed")
 
+    def test_dropped_stream_is_reconnected_a_few_times(self):
+        from streamix.live import LiveReport
+        from streamix.sources.twitch import TwitchUnavailable
+        from streamix.ui import live_panel
+
+        opened, sessions = [], []
+
+        class Stream:
+            def close(self):
+                pass
+
+        def open_stream(channel):
+            opened.append(channel)
+            if len(opened) in (1, 3):  # эфир, потом сбой, потом снова эфир
+                return Stream()
+            raise TwitchUnavailable("Трансляция неактивна.")
+
+        class Session:
+            def __init__(self, *args):
+                sessions.append(self)
+
+            def run(self, stream, chat):
+                return LiveReport(saved=1, message="Поток прервался.")
+
+        window, settings = self._waiting_window(open_stream, Session)
+        with mock.patch.object(live_panel, "RECONNECT_SECONDS", 0.05):
+            window.dashboard.streams.set_urls(["twitch.tv/drop"])
+            window.dashboard.start_button.click()
+            panel = window.analysis.live
+            self.wait(lambda: not panel.active)
+        self.assertEqual(len(sessions), 2)
+        # Коротко работавший эфир не начинает счёт попыток заново.
+        self.assertEqual(len(opened), 1 + live_panel.RECONNECTS)
+        self.assertIn("Сохранено клипов: 2. Поток прервался.", panel.runs[0].row.status.text())
+
+    def test_closing_during_analysis_asks_first(self):
+        from PySide6.QtWidgets import QMessageBox
+        from streamix.live import LiveReport
+
+        class Stream:
+            def close(self):
+                pass
+
+        class Session:
+            def __init__(self, *args):
+                self.cancel = args[7]
+
+            def run(self, stream, chat):
+                self.cancel.wait(30)
+                return LiveReport(stopped_by_user=True)
+
+        window, settings = self._waiting_window(lambda channel: Stream(), Session)
+        window.show()
+        with mock.patch("streamix.core.power.keep_awake") as awake:
+            window.dashboard.streams.set_urls(["twitch.tv/online"])
+            window.dashboard.start_button.click()
+            self.assertEqual(awake.call_args.args, (True,))
+            with mock.patch.object(QMessageBox, "question",
+                                   lambda *a, **k: QMessageBox.StandardButton.No):
+                self.assertFalse(window.close())
+            panel = window.analysis.live
+            self.assertTrue(panel.active)
+            panel.stop_all()
+            self.wait(lambda: not panel.active)
+            self.assertEqual(awake.call_args.args, (False,))
+        window.hide()
+
+    def test_second_copy_is_refused(self):
+        from streamix.core.instance import single_instance
+
+        free, first = single_instance(self.root)
+        self.assertTrue(free)
+        self.assertFalse(single_instance(self.root)[0])
+        first.unlock()
+        self.assertTrue(single_instance(self.root)[0])
+
     def test_load_is_explained_for_many_streams(self):
         from streamix.ui.live_panel import load_note
 

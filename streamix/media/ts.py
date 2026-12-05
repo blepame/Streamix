@@ -30,10 +30,12 @@ def seek_args(path: Path, start: float) -> tuple[list[str], list[str]]:
 
 def repack(
     ffmpeg: str, source: Path, target: Path, duration: float, cancel: threading.Event,
+    until: float | None = None,
 ) -> Path:
     """Копия в MP4 без перекодирования: в нём переход по времени точный."""
     run_ffmpeg(
         [ffmpeg, "-y", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+         *([] if until is None else ["-t", f"{until:.3f}"]),
          "-movflags", "+faststart", "-f", "mp4", str(target)],
         duration, cancel,
     )

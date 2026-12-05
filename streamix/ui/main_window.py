@@ -6,7 +6,7 @@ from PySide6.QtCore import QByteArray, QSize, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QLabel,
-    QHBoxLayout, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QHBoxLayout, QListWidget, QMainWindow, QMessageBox, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from streamix.clips.presets import PresetManager
@@ -233,6 +233,14 @@ class MainWindow(QMainWindow):
         follow(second, first)
 
     def closeEvent(self, event) -> None:
+        if self.analysis.busy and self.isVisible():
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(
+                self, APP_NAME, "Идёт анализ. Остановить его и закрыть программу?",
+                defaultButton=buttons.No,
+            ) != buttons.Yes:
+                event.ignore()
+                return
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.updater.shutdown()
         self.speech.shutdown()

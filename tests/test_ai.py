@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -175,6 +176,11 @@ class ServiceTest(unittest.TestCase):
         for missing in (None, str(self.root / "gone.ts")):
             row["source_path"] = missing
             self.assertEqual(probed(service._small_video(row)), (360, 640, 2))
+        from streamix.media.ts import repack
+
+        long = video("long.ts", "640x360", 20)
+        short = repack(ffmpeg, long, self.root / "short.mp4", 5, threading.Event(), until=5)
+        self.assertLess(probe(find_tool("ffprobe"), short).duration, 8)
         broken = self.root / "broken.ts"
         broken.write_bytes(b"x")
         row["source_path"] = str(broken)
