@@ -297,17 +297,20 @@ class LibraryPage(Page):
         if not (chosen := self._selected()):
             return
         folder = self.database.path.parent
-        if not tiktok.connected(tiktok.load(folder)):
-            self.status.setText("Сначала подключите аккаунт: Налаштунки → TikTok.")
+        data = tiktok.load(folder)
+        if not tiktok.connected(data):
+            self.status.setText("Сначала подключите аккаунт: Настройки → TikTok.")
+            return
+        if (account := self._pick_account(data)) is None:
             return
         clip = self.database.get_clip(chosen[0])
         if self.settings.current.show_without_preset and clip and not unavailable_reason(clip):
-            self._send_choosing_preset(chosen, clip, folder)
+            self._send_choosing_preset(chosen, clip, folder, account)
             return
         if QMessageBox.question(
             self, "Отправить в TikTok",
-            f"Отправить «{chosen[1].name}» в черновики вашего TikTok? Видео уйдёт на серверы "
-            "TikTok. Опубликуете вы сами в приложении.",
+            f"Отправить «{chosen[1].name}» в черновики TikTok «{tiktok.names(data)[account]}»? "
+            "Видео уйдёт на серверы TikTok. Опубликуете вы сами в приложении.",
             defaultButton=QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
@@ -317,11 +320,28 @@ class LibraryPage(Page):
         self.progress.setValue(0)
         self.progress.show()
         self._upload = run_in_background(
-            partial(tiktok.upload_draft, on_progress=self.tiktok_progress.emit),
+            partial(tiktok.upload_draft, on_progress=self.tiktok_progress.emit, account_id=account),
             self._tiktok_finished, self._tiktok_finished, folder, chosen[1],
         )
 
-    def _send_choosing_preset(self, chosen: tuple[int, Path], clip, folder: Path) -> None:
+    def _pick_account(self, data: dict) -> str | None:
+        """id аккаунта TikTok; с несколькими подключёнными спрашиваем, в какой отправить."""
+        listed = tiktok.names(data)
+        if len(listed) == 1:
+            return next(iter(listed))
+        ids, titles = list(listed), list(listed.values())
+        last = tiktok.pick(data)["id"]
+        title, accepted = QInputDialog.getItem(
+            self, "Отправить в TikTok", "В какой аккаунт отправить?", titles,
+            ids.index(last), False)
+        if not accepted:
+            return None
+        account = ids[titles.index(title)]
+        tiktok.remember(self.database.path.parent, account)
+        return account
+
+    def _send_choosing_preset(self, chosen: tuple[int, Path], clip, folder: Path,
+                              account: str) -> None:
         """Включён просмотр без пресета: спрашиваем, в каком виде отправить клип."""
         box = QMessageBox(
             QMessageBox.Icon.Question, "Отправить в TikTok",
@@ -340,11 +360,11 @@ class LibraryPage(Page):
             if editor.result_path is None:
                 self.status.setText("Клип в редакторе не сохранён, отправка отменена.")
                 return
-            self._start_upload(folder, editor.result_path)
+            self._start_upload(folder, editor.result_path, None, account)
         elif box.clickedButton() is without:
-            self._start_upload(folder, None, clip)
+            self._start_upload(folder, None, clip, account)
 
-    def _start_upload(self, folder: Path, video: Path | None, clip=None) -> None:
+    def _start_upload(self, folder: Path, video: Path | None, clip=None, account: str = "") -> None:
         """Отправка в фоне; без video сначала вырезается исходный отрезок без пресета."""
         current = self.settings.current
         ffmpeg = find_tool("ffmpeg", current.ffmpeg_dir)
@@ -361,14 +381,14 @@ class LibraryPage(Page):
 
         def job() -> str:
             if video is not None:
-                return tiktok.upload_draft(folder, video, on_progress=progress)
+                return tiktok.upload_draft(folder, video, on_progress=progress, account_id=account)
             with tempfile.TemporaryDirectory(prefix="streamix-tiktok-") as temp:
                 target = Path(temp) / f"{Path(clip['file_path']).stem}_source.mp4"
                 info = probe(ffprobe, Path(clip["source_path"]))
                 export_clip(ffmpeg, ffprobe, info, 0.0, info.duration,
                             target, Preset(), current.encoder, plain=True)
                 progress(0)
-                return tiktok.upload_draft(folder, target, on_progress=progress)
+                return tiktok.upload_draft(folder, target, on_progress=progress, account_id=account)
 
         self._upload = run_in_background(job, self._tiktok_finished, self._tiktok_finished)
 
