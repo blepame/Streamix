@@ -18,15 +18,19 @@ from streamix.ui.preview import (
 )
 
 VIEW_WIDTH = 540
+PLAIN_HINT = (960, 720)   # исходник без пресета: стартовый размер экрана, дальше окно растягивается
+PLAIN_DECODE = 1280       # ширина декодирования: крупнее окна, чтобы картинка оставалась резкой
 
 
 class ClipViewer(QDialog):
     def __init__(self, settings: SettingsManager, path: Path, parent=None, still: str | None = None,
-                 window: tuple[float, float] | None = None, title: str = ""):
+                 window: tuple[float, float] | None = None, title: str = "",
+                 plain: bool = False):
         """MediaError или OSError, если файла или FFmpeg нет.
 
         window — (начало, длительность): показывается только этот отрезок файла, например
-        клип внутри исходного фрагмента без пресета.
+        клип внутри исходного фрагмента. plain — исходник без пресета: кадр не 9:16, окно
+        сразу под него, без картинки-заглушки.
 
         Окно открывается сразу с картинкой still, а сведения о видео читаются в фоне:
         запуск ffprobe занимает заметное время.
@@ -45,13 +49,15 @@ class ClipViewer(QDialog):
         self.begin = 0.0   # отсчёт от начала показываемого отрезка
         self._frames = 0
         self.window = window
+        self.plain = plain or bool(window)
+        self.view_width = PLAIN_DECODE if self.plain else VIEW_WIDTH
         self.offset = window[0] if window else 0.0
         self.total = 0.0
         self.setWindowTitle(title or path.stem)
 
         self.player = Player()
         self.player.loop = False
-        self.player.width = VIEW_WIDTH
+        self.player.width = self.view_width
         self.player.volume = settings.current.preview_volume / 100
         self.player.frame.connect(self._on_frame)
         self.player.finished.connect(self._on_finished)
@@ -60,9 +66,14 @@ class ClipViewer(QDialog):
 
         layout = QVBoxLayout(self)
         self.screen_view = Screen()
-        if still and not (picture := QImage(still)).isNull():
+        if self.plain:  # без пресета кадр не 9:16: окно сразу нужного размера, картинки пока нет
+            self.screen_view.set_flexible(16 / 9, *PLAIN_HINT)
+        elif still and not (picture := QImage(still)).isNull():
             self.screen_view.show_image(picture)
-        layout.addWidget(self.screen_view, 0, Qt.AlignmentFlag.AlignHCenter)
+        if self.plain:
+            layout.addWidget(self.screen_view, 1)
+        else:
+            layout.addWidget(self.screen_view, 0, Qt.AlignmentFlag.AlignHCenter)
         row = QHBoxLayout()
         self.button = QPushButton()
         self.button.clicked.connect(self.toggle)
@@ -106,7 +117,13 @@ class ClipViewer(QDialog):
         self.total = info.duration
         if self.window:
             self.total = min(self.window[1], max(info.duration - self.offset, 0.5))
-            self.screen_view.setFixedSize(VIEW_WIDTH, round(VIEW_WIDTH * info.height / info.width))
+        if self.plain:
+            aspect = info.width / info.height
+            if abs(aspect - self.screen_view.aspect) > 0.01:  # не 16:9: окно подгоняется под кадр
+                self.screen_view.set_flexible(aspect, *PLAIN_HINT)
+                self.adjustSize()
+            self.view_width = min(PLAIN_DECODE, round(PLAIN_HINT[1] * 1.5 * aspect))
+            self.player.width = self.view_width
         self.position.setRange(0, int(self.total * 10))
         self.position.setEnabled(True)
         self.button.setEnabled(True)
@@ -166,7 +183,7 @@ class ClipViewer(QDialog):
             return
         try:
             moment = min(self.offset + self.begin, max(self.info.duration - 0.1, 0))
-            data = preview.grab_frame(self.ffmpeg, self.info, moment, VIEW_WIDTH)
+            data = preview.grab_frame(self.ffmpeg, self.info, moment, self.view_width)
         except MediaError as error:
             self.message.setText(str(error))
             return

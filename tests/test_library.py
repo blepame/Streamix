@@ -192,17 +192,26 @@ class LibraryTest(unittest.TestCase):
         self.assertFalse(settings.current.show_without_preset)
         settings.update(preview_volume=0, show_without_preset=True)
         self.assertTrue(SettingsManager(self.folder / "settings.json").current.show_without_preset)
-        viewer = ClipViewer(settings, source, window=(2.0, 3.0), title="клип (без пресета)")
+        viewer = ClipViewer(settings, source, title="клип (без пресета)", plain=True)
         self.assertEqual(viewer.windowTitle(), "клип (без пресета)")
+        # окно сразу 16:9, без картинки-заглушки 9:16, которая потом меняла бы размер
+        self.assertEqual((viewer.screen_view.sizeHint().width(), viewer.screen_view.sizeHint().height()), (960, 540))
+        self.assertIsNone(viewer.screen_view.image)
         started = time.time()
         while viewer.info is None or viewer.player.cancel is not None:
             self.assertLess(time.time() - started, 30)
             app.processEvents()
             time.sleep(0.01)
-        self.assertEqual(viewer.total, 3.0)
-        self.assertEqual(viewer.position.maximum(), 30)
-        self.assertEqual(viewer.position.value(), 30)
-        self.assertEqual((viewer.screen_view.width(), viewer.screen_view.height()), (540, 304))
+        self.assertEqual(viewer.total, 6.0)  # весь исходник, а не отрезок клипа
+        self.assertEqual(viewer.position.maximum(), 60)
+        self.assertEqual(viewer.position.value(), 60)
+        viewer.show()
+        app.processEvents()
+        before = viewer.screen_view.width()
+        viewer.resize(1500, 1000)  # экран растёт вместе с окном
+        app.processEvents()
+        self.assertGreater(viewer.screen_view.width(), max(before, 1300))
+        self.assertEqual(viewer.screen_view.aspect, 16 / 9)
         viewer.done(0)
 
     @unittest.skipUnless(FFMPEG, "нужен FFmpeg")
