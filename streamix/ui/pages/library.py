@@ -283,13 +283,12 @@ class LibraryPage(Page):
             try:
                 clip = self.database.get_clip(chosen[0])
                 still = clip["thumbnail_path"] if clip else None
-                path, window, title = chosen[1], None, ""
+                path, plain, title = chosen[1], False, ""
                 if clip and self.settings.current.show_without_preset and not unavailable_reason(clip):
-                    # без пресета: исходный фрагмент, показан только отрезок клипа
-                    path = Path(clip["source_path"])
-                    window = (clip["source_start"], clip["source_duration"])
+                    # без пресета: исходный фрагмент целиком, с запасом до и после клипа
+                    path, plain = Path(clip["source_path"]), True
                     title = f"{chosen[1].stem} (без пресета)"
-                ClipViewer(self.settings, path, self, still, window, title).exec()
+                ClipViewer(self.settings, path, self, still, None, title, plain).exec()
             except Exception as error:
                 log.warning("Просмотр: %s", error)
                 self.status.setText(str(error))
@@ -328,7 +327,7 @@ class LibraryPage(Page):
             QMessageBox.Icon.Question, "Отправить в TikTok",
             f"Загрузить «{chosen[1].name}» с пресетом или нет?\n\n"
             "С пресетом: откроется редактор, настройте кадр и нажмите «Сохранить». "
-            "Без пресета: уйдёт исходное видео как есть.\n"
+            "Без пресета: уйдёт исходное видео целиком, как есть.\n"
             "Видео уйдёт на серверы TikTok в ваши черновики, опубликуете вы сами.", parent=self)
         with_preset = box.addButton("С пресетом", QMessageBox.ButtonRole.YesRole)
         without = box.addButton("Без пресета", QMessageBox.ButtonRole.NoRole)
@@ -366,7 +365,7 @@ class LibraryPage(Page):
             with tempfile.TemporaryDirectory(prefix="streamix-tiktok-") as temp:
                 target = Path(temp) / f"{Path(clip['file_path']).stem}_source.mp4"
                 info = probe(ffprobe, Path(clip["source_path"]))
-                export_clip(ffmpeg, ffprobe, info, clip["source_start"], clip["source_duration"],
+                export_clip(ffmpeg, ffprobe, info, 0.0, info.duration,
                             target, Preset(), current.encoder, plain=True)
                 progress(0)
                 return tiktok.upload_draft(folder, target, on_progress=progress)

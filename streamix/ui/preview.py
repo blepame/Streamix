@@ -13,8 +13,8 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QStyle,
-    QStyleOptionSlider, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSizePolicy, QSlider,
+    QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from streamix.clips import preview, smart
@@ -155,7 +155,20 @@ class Screen(QWidget):
     def __init__(self):
         super().__init__()
         self.image: QImage | None = None
+        self.aspect = 0.0  # ширина / высота, если экран растягивается вместе с окном
         self.setFixedSize(304, 540)
+
+    def set_flexible(self, aspect: float, width: int, tallest: int) -> None:
+        """Экран следует размеру окна: кадр вписывается с сохранением пропорций."""
+        self.aspect = aspect
+        self._hint = QSize(min(width, round(tallest * aspect)), min(round(width / aspect), tallest))
+        self.setMinimumSize(320, max(round(320 / aspect), 120))
+        self.setMaximumSize(16777215, 16777215)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        return self._hint if self.aspect else super().sizeHint()
 
     def show_image(self, image: QImage) -> None:
         self.image = image
@@ -165,7 +178,14 @@ class Screen(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.image is not None:
-            painter.drawImage(self.rect(), self.image)
+            target = self.rect()
+            if self.aspect:  # вписываем с чёрными полями, а не растягиваем
+                width = min(target.width(), round(target.height() * self.aspect))
+                height = round(width / self.aspect)
+                target = QRect((target.width() - width) // 2, (target.height() - height) // 2,
+                               width, height)
+                painter.fillRect(self.rect(), Qt.GlobalColor.black)
+            painter.drawImage(target, self.image)
 
 
 def space_toggles(widget: QWidget, action) -> QShortcut:
