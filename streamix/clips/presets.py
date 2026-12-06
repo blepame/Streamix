@@ -23,6 +23,8 @@ RANGES = {
     "crop_width": (0.1, 1.0), "crop_height": (0.1, 1.0),
     "cam_left": (0.0, 0.95), "cam_top": (0.0, 0.95),
     "cam_width": (0.05, 1.0), "cam_height": (0.05, 1.0), "cam_share": (0.2, 0.5),
+    "title_size": (0.6, 1.6), "title_y": (0.0, 1.0),
+    "title_seconds": (0.0, 60.0),
 }
 
 
@@ -44,6 +46,11 @@ class Preset:
     cam_height: float = 0.35
     cam_share: float = 0.35   # какую часть высоты клипа занимает камера
     cam_on_top: bool = True
+    cam_image: str = ""       # картинка вместо веб-камеры; пусто — камера из кадра
+    title: str = ""           # надпись на клипе, пустая — без неё
+    title_size: float = 1.0
+    title_y: float = 0.12     # высота надписи; с веб-камерой она стоит на стыке
+    title_seconds: float = 0.0  # сколько секунд с начала клипа видна надпись; 0 — весь клип
 
     def normalized(self) -> "Preset":
         values = {}
@@ -69,6 +76,8 @@ class Preset:
                     values[f"{prefix}_{size}"], 1.0 - values[f"{prefix}_{position}"]
                 )
         values["name"] = values["name"].strip()[:60] or "Без названия"
+        values["cam_image"] = values["cam_image"].strip()
+        values["title"] = " ".join(values["title"].split())[:100]
         return Preset(**values)
 
 

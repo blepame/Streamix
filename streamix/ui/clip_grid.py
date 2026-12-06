@@ -1,11 +1,13 @@
 """Клипы плиткой: крупное превью, метка интереса и вопрос «Правдива?»."""
 
+import html
 import json
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QLabel, QListView, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QVBoxLayout,
+    QWidget,
 )
 
 from streamix.core.constants import CATEGORY_LABELS
@@ -32,10 +34,63 @@ def _signature(clip) -> str:
     return repr([clip[name] for name in SHOWN])
 
 
-def why(clip) -> str:
+def reasons(clip) -> list[str]:
     """Из-за чего программа выбрала клип."""
-    reasons = reasons_from_features(json.loads(clip["features"] or "{}"))
-    return "Выбран за: " + ", ".join(reasons) if reasons else ""
+    return reasons_from_features(json.loads(clip["features"] or "{}"))
+
+
+def _tag(text: str) -> QLabel:
+    widget = QLabel(text)
+    widget.setObjectName("tag")
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.ensurePolished()  # размер зависит от стиля
+    return widget
+
+
+class Tags(QWidget):
+    """Причины выбора метками, не больше двух строк: высота у всех карточек одна."""
+
+    ROWS, GAP, WIDTH = 2, 3, CARD_WIDTH - 20
+
+    def __init__(self, names: list[str]):
+        super().__init__()
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(self.GAP)
+        self.names = names
+        rows: list[list[QLabel]] = [[]]
+        used = hidden = 0
+        for name in names:
+            tag = _tag(name)
+            width = min(tag.sizeHint().width(), self.WIDTH)
+            if rows[-1] and used + self.GAP + width > self.WIDTH:
+                if len(rows) == self.ROWS:
+                    hidden += 1
+                    continue
+                rows.append([])
+                used = 0
+            used += width + (self.GAP if rows[-1] else 0)
+            rows[-1].append(tag)
+        if hidden:  # место под «+N» освобождается за счёт последней метки
+            more = _tag(f"+{hidden}")
+            while len(rows[-1]) > 1 and sum(
+                t.sizeHint().width() + self.GAP for t in rows[-1]
+            ) + more.sizeHint().width() > self.WIDTH:
+                rows[-1].pop()
+                hidden += 1
+                more.setText(f"+{hidden}")
+            rows[-1].append(more)
+        for tags in rows:
+            line = QHBoxLayout()
+            line.setSpacing(self.GAP)
+            for tag in tags:
+                line.addWidget(tag)
+            line.addStretch()
+            column.addLayout(line)
+        column.addStretch()
+        self.setFixedHeight(self.ROWS * _tag("Ру").sizeHint().height() + self.GAP)
+        if names:
+            self.setToolTip("Выбран за: " + ", ".join(names))
 
 
 def said(clip, limit: int = 90) -> str:
@@ -90,12 +145,13 @@ class ClipCard(QWidget):
             ))
         layout.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignHCenter)
         mark = f"{CATEGORY_LABELS[clip['category']]} · {clip['score']}"
-        if clip["ai_score"] is not None:
-            mark += f" · ИИ {clip['ai_score']}"
+        if clip["ai_score"] is not None:  # на карточке мало места: уровень показывает цвет
+            mark = f"{clip['score']} · ИИ {clip['ai_score']}"
         self.badge = QLabel(mark)
         if clip["ai_score"] is not None:
             self.badge.setToolTip(
-                f"Программа: {clip['base_score']}, ИИ: {clip['ai_score']}, итог — среднее."
+                f"{CATEGORY_LABELS[clip['category']]} интерес. Программа: {clip['base_score']}, "
+                f"ИИ: {clip['ai_score']}, итог {clip['score']} — среднее."
             )
         self.badge.setObjectName("badge")
         self.badge.setProperty("level", clip["category"])
@@ -107,8 +163,11 @@ class ClipCard(QWidget):
         layout.addWidget(_Line(
             f"{clip['duration']:.0f} с · {format_size(clip['size_bytes'])}", "muted"
         ))
-        layout.addWidget(_Line(why(clip), "muted"))
-        layout.addWidget(_Line(said(clip), "muted"))
+        layout.addWidget(Tags(reasons(clip)))
+        speech = _Line(said(clip), "muted")
+        if clip["transcript"]:  # <qt> переносит длинный текст по строкам
+            speech.setToolTip(f"<qt>{html.escape(said(clip, 2000))}</qt>")
+        layout.addWidget(speech)
         self.rating = Rating(database, clip["id"])
         layout.addWidget(self.rating)
 

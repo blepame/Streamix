@@ -374,6 +374,11 @@ class LiveSession:
         events = self._calibrator.apply(
             self.history.events(chat.messages(since=self.history.start))
         )
+        if current.scoring_mode == "chat" and chat.total:
+            # Порог проверяется по итоговой оценке: клип, который в списке окажется ниже порога,
+            # не вырезается вовсе.
+            events = [replace(e, base_score=e.score, score=chat_score(e.score, e.features))
+                      for e in events]
         ready = []
         for event in events:
             # Одно событие видно на многих проходах: считаем его один раз.
@@ -469,8 +474,10 @@ class LiveSession:
             source = self._keep_source(joined, target.stem)
             metrics = {**self.history.metrics(start, end), "mode": current.scoring_mode}
             # Без сообщений чата смех оценить не по чему: оценка остаётся обычной.
-            if current.scoring_mode == "chat" and self._chat is not None and self._chat.total:
-                metrics["classic_score"] = event.score
+            if event.base_score is not None:  # формула чата уже применена до порога
+                metrics["classic_score"] = event.base_score
+            elif current.scoring_mode == "chat" and self._chat is not None and self._chat.total:
+                metrics["classic_score"] = event.score  # ручная метка: порога у неё нет
                 event = replace(event, score=chat_score(event.score, event.features))
             clip_id = database.add_clip(NewClip(
                 streamer=self.channel, title=target.stem, file_path=str(target),

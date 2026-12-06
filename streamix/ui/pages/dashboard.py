@@ -1,3 +1,5 @@
+from datetime import date, datetime, timezone
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QHeaderView, QPushButton,
@@ -15,6 +17,11 @@ from streamix.ui.pages.common import Page, card, label
 from streamix.ui.streams import StreamList
 
 COLUMNS = ("Название", "Стример", "Дата", "Интерес", "Длительность", "Размер")
+
+
+def _local_day(created_at: str) -> date:
+    """База хранит время в UTC, «сегодня» считается по часам компьютера."""
+    return datetime.fromisoformat(created_at).replace(tzinfo=timezone.utc).astimezone().date()
 
 
 class DashboardPage(Page):
@@ -64,10 +71,17 @@ class DashboardPage(Page):
 
         stats = QHBoxLayout()
         self.clip_count = self._stat(stats, "Клипов в библиотеке")
+        self.today_count = self._stat(stats, "Клипов за сегодня")
+        self.unrated_count = self._stat(stats, "Без ответа")
+        self.live_count = self._stat(stats, "Идёт эфиров")
         self.free_space = self._stat(stats, "Свободно на диске")
-        self.ffmpeg_state = self._stat(stats, "FFmpeg")
-        self.nvenc_state = self._stat(stats, "NVIDIA NVENC")
+        self.live_count.setText("0")
         self.body.addLayout(stats)
+
+        # Про FFmpeg и NVENC говорится, только когда что-то не так.
+        self.problem = label("", "muted")
+        self.problem.hide()
+        self.body.addWidget(self.problem)
 
         self.folder_hint = QPushButton("Выберите папку для клипов в настройках")
         self.folder_hint.setObjectName("primary")
@@ -92,6 +106,9 @@ class DashboardPage(Page):
         layout.addWidget(value)
         row.addWidget(frame, 1)
         return value
+
+    def show_live(self, streams: list) -> None:
+        self.live_count.setText(str(sum(s.state == "live" for s in streams)))
 
     def set_live(self, active: bool) -> None:
         self._live = active
@@ -129,12 +146,14 @@ class DashboardPage(Page):
         self.folder_hint.setVisible(not current.library_root)
         free = environment.free_space_bytes(current.library_root)
         self.free_space.setText("—" if free is None else environment.format_size(free))
-        self.clip_count.setText(str(len(self.database.existing_clips())))
-        self._fill_table()
+        clips = self.database.existing_clips()
+        self.clip_count.setText(str(len(clips)))
+        self.today_count.setText(str(sum(_local_day(c["created_at"]) == date.today() for c in clips)))
+        self.unrated_count.setText(str(sum(c["liked"] is None for c in clips)))
+        self._fill_table(clips[:10])
         self._check_ffmpeg(current.ffmpeg_dir)
 
-    def _fill_table(self) -> None:
-        clips = self.database.existing_clips()[:10]
+    def _fill_table(self, clips: list) -> None:
         self.table.setVisible(bool(clips))
         self.empty_hint.setVisible(not clips)
         self.table.setRowCount(len(clips))
@@ -150,8 +169,7 @@ class DashboardPage(Page):
     def _check_ffmpeg(self, directory: str) -> None:
         if self._check is not None or directory == self._checked_dir:
             return
-        self.ffmpeg_state.setText("Проверка…")
-        self.nvenc_state.setText("Проверка…")
+        self._show_problem("")
         self._checked_dir = directory
         self._check = workers.Task(environment.check_ffmpeg, directory)
         self._check.signals.done.connect(self._show_ffmpeg)
@@ -160,17 +178,22 @@ class DashboardPage(Page):
 
     def _show_ffmpeg(self, status: environment.FFmpegStatus) -> None:
         self._check = None
-        found = status.ffmpeg and status.ffprobe
-        self.ffmpeg_state.setText("Найден" if found else "Не найден")
-        self.nvenc_state.setText("Доступен" if status.nvenc else "Недоступен")
+        if not (status.ffmpeg and status.ffprobe):
+            self._show_problem("FFmpeg не найден: клипы не создаются. Укажите папку в настройках.")
+        elif not status.nvenc:
+            self._show_problem("NVIDIA NVENC недоступен: видео кодирует процессор, это медленнее.")
+        else:
+            self._show_problem("")
         self._recheck_if_changed()
 
     def _ffmpeg_failed(self, message: str) -> None:
         self._check = None
-        self.ffmpeg_state.setText("Ошибка")
-        self.nvenc_state.setText("—")
-        self.ffmpeg_state.setToolTip(message)
+        self._show_problem(f"Не удалось проверить FFmpeg: {message}")
         self._recheck_if_changed()
+
+    def _show_problem(self, text: str) -> None:
+        self.problem.setText(text)
+        self.problem.setVisible(bool(text))
 
     def _recheck_if_changed(self) -> None:
         """Папку FFmpeg могли поменять, пока шла проверка."""

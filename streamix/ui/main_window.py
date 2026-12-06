@@ -117,6 +117,7 @@ class MainWindow(QMainWindow):
         self.analysis.stop_state.connect(self.dashboard.set_stop_state)
         self.dashboard.stop_analysis.connect(self.analysis.stop)
         self.analysis.live.streams_changed.connect(self.dashboard.live_cards.show_streams)
+        self.analysis.live.streams_changed.connect(self.dashboard.show_live)
         self.dashboard.live_cards.stop_requested.connect(self.analysis.live.stop_channel)
         self._link_streams(self.dashboard.streams, self.analysis.live.streams)
         self._restore_links()

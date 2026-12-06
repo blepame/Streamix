@@ -25,16 +25,29 @@ def _fill(width: int, height: int, zoom: float, x: float, y: float) -> str:
     )
 
 
-def filter_graph(preset: Preset, source: str = "[0:v:0]", output: str = "[v]") -> str:
-    """Граф фильтров от source до output. Режим smart заранее превращается в crop."""
+def camera_height(preset: Preset) -> int:
+    return _even(HEIGHT * preset.cam_share)
+
+
+def filter_graph(preset: Preset, source: str = "[0:v:0]", output: str = "[v]",
+                 camera_image: str = "") -> str:
+    """Граф фильтров от source до output. Режим smart заранее превращается в crop.
+
+    camera_image — вход с картинкой, которая стоит вместо веб-камеры (только game_cam)."""
     region = _region(preset.crop_left, preset.crop_top, preset.crop_width, preset.crop_height)
     end = f"setsar=1,format=yuv420p{output}"
     if preset.mode in ("crop", "smart"):
         return f"{source}{region},{_fill(WIDTH, HEIGHT, preset.zoom, preset.x, preset.y)},{end}"
     if preset.mode == "game_cam":
-        cam_height = _even(HEIGHT * preset.cam_share)
+        cam_height = camera_height(preset)
         camera = _region(preset.cam_left, preset.cam_top, preset.cam_width, preset.cam_height)
         order = "[cam][game]" if preset.cam_on_top else "[game][cam]"
+        if camera_image:
+            return (
+                f"{camera_image}{_fill(WIDTH, cam_height, 1.0, 0.5, 0.5)},format=yuv420p[cam];"
+                f"{source}{region},{_fill(WIDTH, HEIGHT - cam_height, preset.zoom, preset.x, preset.y)}[game];"
+                f"{order}vstack=inputs=2:shortest=1,{end}"
+            )
         return (
             f"{source}split=2[a][b];"
             f"[a]{camera},{_fill(WIDTH, cam_height, 1.0, 0.5, 0.5)}[cam];"

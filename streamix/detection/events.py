@@ -44,6 +44,7 @@ class Event:
     # Значения сигналов во время события: по ним учится калибровка.
     features: dict[str, float] = field(default_factory=dict, compare=False)
     approved: bool | None = None  # решение другой формулы; None — обычное правило
+    base_score: int | None = None  # оценка до формулы чата, если она уже применена
 
 
 @dataclass(frozen=True)

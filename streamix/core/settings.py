@@ -54,6 +54,7 @@ class Settings:
     require_evidence: bool = True  # клип только при смехе, крике или реакции чата
     scoring_mode: str = "classic"  # classic, new (проверяемая) или chat (смех в чате)
     per_streamer: bool = False  # экспериментально: своя подстройка по оценкам у каждого стримера
+    show_without_preset: bool = False  # просмотр клипа из исходника, в TikTok — по выбору
     per_streamer_preset: bool = False  # у привязанных стримеров свой пресет 9:16
     streamer_presets: str = ""  # JSON: ник в нижнем регистре -> имя пресета
     local_streamer: str = "Local"

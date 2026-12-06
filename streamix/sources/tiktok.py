@@ -1,0 +1,302 @@
+"""Отправка клипа в черновики TikTok по официальному API (Login Kit и Content Posting API).
+
+Ключ и секрет приложения пользователь вводит свои. Вместе с токенами они лежат в файле,
+зашифрованном Windows для текущей учётной записи, и в журнал не попадают. Программа только
+кладёт видео в черновики: публикует его человек в самом TikTok.
+"""
+
+import hashlib
+import io
+import json
+import logging
+import secrets
+import ssl
+import string
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from streamix.analysis import gemini
+
+log = logging.getLogger(__name__)
+
+AUTHORIZE_URL = "https://www.tiktok.com/v2/auth/authorize/"
+API = "https://open.tiktokapis.com/v2"
+SCOPES = "user.info.basic,video.upload"
+FILE = "tiktok.dat"
+LOGIN_SECONDS = 300
+SINGLE_LIMIT = 64 * 1024 ** 2  # до этого размера файл уходит одним куском
+CHUNK = 32 * 1024 ** 2
+
+ERRORS = {
+    "spam_risk_too_many_pending_share":
+        "В TikTok уже 5 неразобранных черновиков за сутки. Разберите их и повторите позже.",
+    "spam_risk_user_banned_from_posting": "TikTok запретил этому аккаунту публикации.",
+    "access_token_invalid": "Вход в TikTok устарел. Отключите аккаунт и подключите снова.",
+    "scope_not_authorized": "Нет разрешения на загрузку. Подключите аккаунт снова.",
+    "rate_limit_exceeded": "TikTok просит подождать: слишком много запросов.",
+}
+
+
+class TikTokError(Exception):
+    """Сообщение, понятное пользователю."""
+
+
+# --- хранение
+
+def load(folder: Path) -> dict:
+    try:
+        data = json.loads(gemini._crypt((folder / FILE).read_bytes(), protect=False))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, gemini.AiError):
+        return {}
+
+
+def save(folder: Path, data: dict) -> None:
+    path = folder / FILE
+    if not data:
+        path.unlink(missing_ok=True)
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_bytes(gemini._crypt(json.dumps(data).encode("utf-8"), protect=True))
+    temporary.replace(path)
+
+
+def connected(data: dict) -> bool:
+    return bool(data.get("refresh_token"))
+
+
+# --- запросы
+
+def _open(request):
+    import truststore
+
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return urllib.request.urlopen(request, timeout=150, context=context)
+
+
+def _call(url: str, opener: Callable, data: bytes | None = None, headers: dict | None = None,
+          method: str | None = None) -> dict:
+    request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with opener(request) as response:
+            body = response.read()
+    except urllib.error.HTTPError as error:
+        body = error.read() if error.fp else b""
+        if not body.lstrip().startswith(b"{"):
+            raise TikTokError(f"TikTok отклонил запрос (код {error.code}).") from None
+    except OSError:
+        raise TikTokError("Нет связи с TikTok.") from None
+    try:
+        answer = json.loads(body or b"{}")
+        problem = answer.get("error")
+    except (ValueError, AttributeError):
+        raise TikTokError("TikTok прислал непонятный ответ.") from None
+    # у входа ошибка — строка, у остальных методов — объект с code == "ok" при успехе
+    if isinstance(problem, dict):
+        code, text = problem.get("code", ""), problem.get("message", "")
+    else:
+        code, text = problem or "", answer.get("error_description", "")
+    if code and code != "ok":
+        log.warning("TikTok: %s %s", code, str(text)[:200])
+        raise TikTokError(ERRORS.get(code, f"TikTok: {text or code}"))
+    return answer
+
+
+def _token(fields: dict, opener: Callable) -> dict:
+    answer = _call(f"{API}/oauth/token/", opener, urllib.parse.urlencode(fields).encode(),
+                   {"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        return {
+            "access_token": answer["access_token"],
+            "refresh_token": answer["refresh_token"],
+            "expires_at": time.time() + float(answer["expires_in"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        raise TikTokError("TikTok не выдал доступ.") from None
+
+
+def _json_call(url: str, token: str, body: dict, opener: Callable) -> dict:
+    return _call(url, opener, json.dumps(body).encode(), {
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8",
+    }).get("data") or {}
+
+
+def access_token(folder: Path, opener: Callable = _open) -> str:
+    data = load(folder)
+    if not connected(data):
+        raise TikTokError("Аккаунт TikTok не подключён: Налаштунки → TikTok.")
+    if data.get("expires_at", 0) - time.time() < 120:
+        data.update(_token({
+            "client_key": data["client_key"], "client_secret": data["client_secret"],
+            "grant_type": "refresh_token", "refresh_token": data["refresh_token"],
+        }, opener))
+        save(folder, data)  # старый refresh_token после обновления не действует
+    return data["access_token"]
+
+
+# --- вход
+
+def authorize_url(client_key: str, redirect: str, state: str, verifier: str) -> str:
+    return AUTHORIZE_URL + "?" + urllib.parse.urlencode({
+        "client_key": client_key, "scope": SCOPES, "response_type": "code",
+        "redirect_uri": redirect, "state": state,
+        # TikTok требует SHA-256 в hex, а не base64url, как в обычном PKCE
+        "code_challenge": hashlib.sha256(verifier.encode()).hexdigest(),
+        "code_challenge_method": "S256",
+    })
+
+
+def connect(folder: Path, cancel: threading.Event, opener: Callable = _open,
+            browser: Callable = webbrowser.open, seconds: float = LOGIN_SECONDS) -> str:
+    """Открывает вход TikTok в браузере, ждёт ответа на 127.0.0.1 и возвращает имя аккаунта."""
+    data = load(folder)
+    if not data.get("client_key") or not data.get("client_secret"):
+        raise TikTokError("Сначала сохраните Client key и Client secret.")
+    state = secrets.token_urlsafe(24)
+    alphabet = string.ascii_letters + string.digits + "-._~"
+    verifier = "".join(secrets.choice(alphabet) for _ in range(64))
+    answer: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 5
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            # чужой запрос без нашего state вход не прерывает
+            ok = url.path == "/callback/" and query.get("state") == state
+            if ok:
+                answer.update(query)
+            self.send_response(200 if ok else 404)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            if ok:
+                self.wfile.write("Готово. Вернитесь в Streamix, эту вкладку можно закрыть."
+                                 .encode("utf-8"))
+
+        def log_message(self, *_):  # в адресе код входа, в журнал он не нужен
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.timeout = 0.5
+        redirect = f"http://127.0.0.1:{server.server_port}/callback/"
+        browser(authorize_url(data["client_key"], redirect, state, verifier))
+        deadline = time.monotonic() + seconds
+        while not answer and not cancel.is_set() and time.monotonic() < deadline:
+            server.handle_request()
+    if cancel.is_set():
+        raise TikTokError("Вход отменён.")
+    if not answer:
+        raise TikTokError("TikTok не ответил. Попробуйте подключить ещё раз.")
+    if "code" not in answer:
+        reason = answer.get("error_description") or answer.get("error") or "доступ не выдан"
+        raise TikTokError(f"Вход не выполнен: {reason}")
+    data.update(_token({
+        "client_key": data["client_key"], "client_secret": data["client_secret"],
+        "code": answer["code"], "grant_type": "authorization_code",
+        "redirect_uri": redirect, "code_verifier": verifier,
+    }, opener))
+    data["name"] = ""
+    save(folder, data)
+    try:
+        user = _call(f"{API}/user/info/?fields=open_id,display_name", opener,
+                     headers={"Authorization": f"Bearer {data['access_token']}"})
+        data["name"] = str(user["data"]["user"].get("display_name", ""))
+        save(folder, data)
+    except (TikTokError, KeyError, TypeError, AttributeError) as error:
+        log.warning("Имя аккаунта TikTok не получено: %s", error)
+    return data["name"]
+
+
+def disconnect(folder: Path, opener: Callable = _open) -> None:
+    """Отзывает доступ и забывает токены; ключ и секрет приложения остаются."""
+    data = load(folder)
+    if data.get("access_token"):
+        try:
+            _token_fields = {"client_key": data["client_key"],
+                             "client_secret": data["client_secret"],
+                             "token": data["access_token"]}
+            _call(f"{API}/oauth/revoke/", opener,
+                  urllib.parse.urlencode(_token_fields).encode(),
+                  {"Content-Type": "application/x-www-form-urlencoded"})
+        except TikTokError as error:
+            log.warning("Доступ TikTok не отозван: %s", error)
+    save(folder, {k: data[k] for k in ("client_key", "client_secret") if k in data})
+
+
+# --- загрузка
+
+def chunks(size: int) -> list[tuple[int, int]]:
+    """(первый байт, последний байт); хвост достаётся последнему куску."""
+    if size <= SINGLE_LIMIT:
+        return [(0, size - 1)]
+    count = size // CHUNK
+    return [(i * CHUNK, size - 1 if i == count - 1 else (i + 1) * CHUNK - 1)
+            for i in range(count)]
+
+
+class _Counted(io.BytesIO):
+    """Кусок файла, который сообщает, сколько байт уже отдано в сеть."""
+
+    def __init__(self, data: bytes, on_read: Callable[[int], None]):
+        super().__init__(data)
+        self._on_read = on_read
+
+    def read(self, size: int = -1) -> bytes:
+        block = super().read(size)
+        self._on_read(self.tell())
+        return block
+
+
+def upload_draft(folder: Path, video: Path, opener: Callable = _open,
+                 pause: Callable = time.sleep,
+                 on_progress: Callable[[int], None] = lambda percent: None) -> str:
+    """Кладёт клип в черновики и возвращает сообщение о том, что получилось."""
+    try:
+        size = video.stat().st_size
+    except OSError:
+        raise TikTokError("Файл клипа не найден.") from None
+    if not size:
+        raise TikTokError("Файл клипа пуст.")
+    token = access_token(folder, opener)
+    parts = chunks(size)
+    started = _json_call(f"{API}/post/publish/inbox/video/init/", token, {"source_info": {
+        "source": "FILE_UPLOAD", "video_size": size,
+        "chunk_size": size if len(parts) == 1 else CHUNK, "total_chunk_count": len(parts),
+    }}, opener)
+    if not started.get("upload_url") or not started.get("publish_id"):
+        raise TikTokError("TikTok не принял клип.")
+    with video.open("rb") as source:
+        for first, last in parts:
+            request = urllib.request.Request(
+                started["upload_url"], method="PUT",
+                data=_Counted(source.read(last - first + 1),
+                              lambda sent, first=first: on_progress((first + sent) * 100 // size)),
+                headers={"Content-Type": "video/mp4", "Content-Length": str(last - first + 1),
+                         "Content-Range": f"bytes {first}-{last}/{size}"},
+            )
+            try:
+                with opener(request) as response:
+                    response.read()
+            except urllib.error.HTTPError as error:
+                raise TikTokError(f"Загрузка прервана (код {error.code}).") from None
+            except OSError:
+                raise TikTokError("Связь прервалась во время загрузки.") from None
+    on_progress(100)
+    for _ in range(20):  # около минуты: TikTok разбирает видео после загрузки
+        pause(3)
+        status = _json_call(f"{API}/post/publish/status/fetch/", token,
+                            {"publish_id": started["publish_id"]}, opener)
+        if status.get("status") in ("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"):
+            return "Клип в TikTok: откройте уведомление во «Входящих» и опубликуйте."
+        if status.get("status") == "FAILED":
+            raise TikTokError(f"TikTok отклонил видео: {status.get('fail_reason') or 'без причины'}")
+    return "Клип загружен, TikTok ещё обрабатывает его. Загляните во «Входящие» позже."

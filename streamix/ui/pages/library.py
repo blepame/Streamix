@@ -1,16 +1,19 @@
 """Библиотека: папки стримеров и дат, поиск, фильтры, статистика, оценка клипов."""
 
 import collections
+import html
 import logging
 import os
 import sqlite3
+import tempfile
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QFile, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QFile, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox,
-    QPushButton, QTreeWidget, QTreeWidgetItem,
+    QProgressBar, QPushButton, QTreeWidget, QTreeWidgetItem,
 )
 
 from streamix import library
@@ -24,16 +27,20 @@ from streamix.core.paths import AppPaths
 from streamix.core.settings import SettingsManager
 from streamix.media.probe import probe
 from streamix.report import build_report
+from streamix.sources import tiktok
 from streamix.ui import workers
 from streamix.ui.editor import ClipEditor, unavailable_reason
-from streamix.detection.calibration import REASONS, describe
+from streamix.detection.calibration import REASONS, brief, describe
 from streamix.ui.clip_grid import ID_ROLE, PATH_ROLE, ClipGrid
 from streamix.ui.pages.common import EmptyHint, Page, label
+from streamix.ui.tiktok_panel import run_in_background
 from streamix.ui.viewer import ClipViewer
 
 log = logging.getLogger(__name__)
 
 class LibraryPage(Page):
+    tiktok_progress = Signal(int)  # из потока загрузки
+
     def __init__(self, database: Database, settings: SettingsManager, presets: PresetManager):
         super().__init__("Список клипов")
         self.database = database
@@ -45,10 +52,6 @@ class LibraryPage(Page):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(400)
         self._refresh_timer.timeout.connect(self._refresh_when_free)
-        self.body.addWidget(label(
-            "Отметьте, был ли момент действительно интересным. Двойной щелчок открывает просмотр.",
-            "muted",
-        ))
         self.calibration = label("", "muted")
         self.body.addWidget(self.calibration)
         filters = QHBoxLayout()
@@ -110,6 +113,10 @@ class LibraryPage(Page):
         self.banner_button = QPushButton("Копия выбранного клипа с баннером")
         self.banner_button.clicked.connect(self.add_banner)
         extra.addWidget(self.banner_button)
+        self.tiktok_button = QPushButton("В TikTok")
+        self.tiktok_button.setToolTip("Отправить выбранный клип в черновики TikTok")
+        self.tiktok_button.clicked.connect(self.send_to_tiktok)
+        extra.addWidget(self.tiktok_button)
         extra.addStretch()
         report_button = QPushButton("Отчёт для разработчика…")
         report_button.setToolTip(
@@ -119,7 +126,14 @@ class LibraryPage(Page):
         extra.addWidget(report_button)
         self.body.addLayout(extra)
         self.status = label("", "muted")
-        self.body.addWidget(self.status)
+        bottom = QHBoxLayout()
+        self.progress = QProgressBar()
+        self.progress.setFixedWidth(160)
+        self.progress.hide()
+        self.tiktok_progress.connect(self._show_progress)
+        bottom.addWidget(self.progress)
+        bottom.addWidget(self.status, 1)
+        self.body.addLayout(bottom)
         self._clips: list = []
         self._hidden = 0  # скрыто фильтром порога
         self._described = ("", "")  # по каким ответам и какой получился текст про обучение
@@ -147,7 +161,12 @@ class LibraryPage(Page):
         common = [f"{REASONS[key].lower()} — {n}" for key, n in counts.most_common(3) if key in REASONS]
         if common:
             text += " Чаще всего не нравится: " + ", ".join(common) + "."
-        self.calibration.setText(text)
+        # В шапке одна строка, всё остальное — в подсказке при наведении.
+        self.calibration.setText(f"{brief(self._described[1])} Подробнее — наведите.")
+        self.calibration.setToolTip(
+            "<qt>Отметьте, был ли момент действительно интересным. Двойной щелчок открывает "
+            f"просмотр.<br><br>{html.escape(text)}</qt>"
+        )
 
     def _rated(self) -> None:
         # Только ответы: перечитывать все клипы и файлы при каждом «Да / Нет» слишком долго.
@@ -262,10 +281,113 @@ class LibraryPage(Page):
     def view(self) -> None:
         if chosen := self._selected():
             try:
-                ClipViewer(self.settings, chosen[1], self).exec()
+                clip = self.database.get_clip(chosen[0])
+                still = clip["thumbnail_path"] if clip else None
+                path, window, title = chosen[1], None, ""
+                if clip and self.settings.current.show_without_preset and not unavailable_reason(clip):
+                    # без пресета: исходный фрагмент, показан только отрезок клипа
+                    path = Path(clip["source_path"])
+                    window = (clip["source_start"], clip["source_duration"])
+                    title = f"{chosen[1].stem} (без пресета)"
+                ClipViewer(self.settings, path, self, still, window, title).exec()
             except Exception as error:
                 log.warning("Просмотр: %s", error)
                 self.status.setText(str(error))
+
+    def send_to_tiktok(self) -> None:
+        if not (chosen := self._selected()):
+            return
+        folder = self.database.path.parent
+        if not tiktok.connected(tiktok.load(folder)):
+            self.status.setText("Сначала подключите аккаунт: Налаштунки → TikTok.")
+            return
+        clip = self.database.get_clip(chosen[0])
+        if self.settings.current.show_without_preset and clip and not unavailable_reason(clip):
+            self._send_choosing_preset(chosen, clip, folder)
+            return
+        if QMessageBox.question(
+            self, "Отправить в TikTok",
+            f"Отправить «{chosen[1].name}» в черновики вашего TikTok? Видео уйдёт на серверы "
+            "TikTok. Опубликуете вы сами в приложении.",
+            defaultButton=QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.tiktok_button.setEnabled(False)
+        self.status.setText("Отправляю в TikTok…")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.show()
+        self._upload = run_in_background(
+            partial(tiktok.upload_draft, on_progress=self.tiktok_progress.emit),
+            self._tiktok_finished, self._tiktok_finished, folder, chosen[1],
+        )
+
+    def _send_choosing_preset(self, chosen: tuple[int, Path], clip, folder: Path) -> None:
+        """Включён просмотр без пресета: спрашиваем, в каком виде отправить клип."""
+        box = QMessageBox(
+            QMessageBox.Icon.Question, "Отправить в TikTok",
+            f"Загрузить «{chosen[1].name}» с пресетом или нет?\n\n"
+            "С пресетом: откроется редактор, настройте кадр и нажмите «Сохранить». "
+            "Без пресета: уйдёт исходное видео как есть.\n"
+            "Видео уйдёт на серверы TikTok в ваши черновики, опубликуете вы сами.", parent=self)
+        with_preset = box.addButton("С пресетом", QMessageBox.ButtonRole.YesRole)
+        without = box.addButton("Без пресета", QMessageBox.ButtonRole.NoRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is with_preset:
+            editor = ClipEditor(self.settings, self.database, self.presets, chosen[0], self)
+            editor.exec()
+            self.refresh()
+            if editor.result_path is None:
+                self.status.setText("Клип в редакторе не сохранён, отправка отменена.")
+                return
+            self._start_upload(folder, editor.result_path)
+        elif box.clickedButton() is without:
+            self._start_upload(folder, None, clip)
+
+    def _start_upload(self, folder: Path, video: Path | None, clip=None) -> None:
+        """Отправка в фоне; без video сначала вырезается исходный отрезок без пресета."""
+        current = self.settings.current
+        ffmpeg = find_tool("ffmpeg", current.ffmpeg_dir)
+        ffprobe = find_tool("ffprobe", current.ffmpeg_dir)
+        if video is None and (not ffmpeg or not ffprobe):
+            self.status.setText("FFmpeg не найден.")
+            return
+        self.tiktok_button.setEnabled(False)
+        self.status.setText("Готовлю видео без пресета…" if video is None else "Отправляю в TikTok…")
+        self.progress.setRange(0, 0 if video is None else 100)
+        self.progress.setValue(0)
+        self.progress.show()
+        progress = self.tiktok_progress.emit
+
+        def job() -> str:
+            if video is not None:
+                return tiktok.upload_draft(folder, video, on_progress=progress)
+            with tempfile.TemporaryDirectory(prefix="streamix-tiktok-") as temp:
+                target = Path(temp) / f"{Path(clip['file_path']).stem}_source.mp4"
+                info = probe(ffprobe, Path(clip["source_path"]))
+                export_clip(ffmpeg, ffprobe, info, clip["source_start"], clip["source_duration"],
+                            target, Preset(), current.encoder, plain=True)
+                progress(0)
+                return tiktok.upload_draft(folder, target, on_progress=progress)
+
+        self._upload = run_in_background(job, self._tiktok_finished, self._tiktok_finished)
+
+    def _show_progress(self, percent: int) -> None:
+        if self.tiktok_button.isEnabled():  # запоздавший сигнал после конца отправки
+            return
+        if percent >= 100:  # файл передан; сколько TikTok будет его разбирать, неизвестно
+            self.progress.setRange(0, 0)
+            self.status.setText("TikTok обрабатывает видео…")
+        else:
+            self.progress.setRange(0, 100)  # после вырезки без пресета полоса из ожидания становится шкалой
+            self.progress.setValue(percent)
+            self.status.setText("Отправляю в TikTok…")
+
+    def _tiktok_finished(self, message: str) -> None:
+        self.tiktok_button.setEnabled(True)
+        self.progress.hide()
+        self.status.setText(message)
 
     def save_report(self) -> None:
         desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)

@@ -7,10 +7,13 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QIcon, QIconEngine, QImage, QKeySequence, QPainter, QPalette, QPen, QPixmap, QPolygonF,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QStyle,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QPushButton, QRubberBand, QSlider, QStyle,
     QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
@@ -26,6 +29,60 @@ from streamix.ui.compose import Placement, compose, image_from_rgb, placeholder
 from streamix.ui.pages.common import label
 
 log = logging.getLogger(__name__)
+
+class _PlayIcon(QIconEngine):
+    """Треугольник или две полоски. Рисуются сами: у символов из шрифта пропорции и высота
+    строки разные, и кнопка меняла размер. Цвет берётся из палитры текущей темы."""
+
+    def __init__(self, paused: bool):
+        super().__init__()
+        self.paused = paused
+
+    def paint(self, painter, rect, mode, _state):
+        group = (QPalette.ColorGroup.Disabled if mode == QIcon.Mode.Disabled
+                 else QPalette.ColorGroup.Active)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QApplication.palette().color(group, QPalette.ColorRole.ButtonText))
+        side = min(rect.width(), rect.height())
+        center = QRectF(rect).center()
+        height, width = side * 0.8, side * 0.7  # равносторонний треугольник чуть уже высоты
+        left, top = center.x() - width / 2, center.y() - height / 2
+        if self.paused:
+            bar = width * 0.34
+            painter.drawRect(QRectF(left, top, bar, height))
+            painter.drawRect(QRectF(left + width - bar, top, bar, height))
+        else:
+            painter.drawPolygon(QPolygonF([
+                QPointF(left, top), QPointF(left + width, center.y()), QPointF(left, top + height),
+            ]))
+        painter.restore()
+
+    def pixmap(self, size, mode, state):
+        picture = QPixmap(size)
+        picture.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(picture)
+        self.paint(painter, QRect(0, 0, size.width(), size.height()), mode, state)
+        painter.end()
+        return picture
+
+    def clone(self):
+        return _PlayIcon(self.paused)
+
+
+def show_playing(button: QPushButton, playing: bool) -> None:
+    """Кнопка «Играть / Пауза» одного размера в обоих состояниях."""
+    if not button.property("play_sized"):
+        button.setProperty("play_sized", True)
+        button.setIconSize(QSize(12, 12))
+        button.setText("Играть")
+        button.setIcon(QIcon(_PlayIcon(False)))
+        button.ensurePolished()
+        button.setMinimumWidth(button.sizeHint().width())
+    button.setText("Пауза" if playing else "Играть")
+    button.setIcon(QIcon(_PlayIcon(playing)))
+
 
 VIDEO_FILTER = "Видео (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.flv);;Все файлы (*)"
 SAMPLE_SECONDS = 10.0
@@ -120,7 +177,7 @@ def space_toggles(widget: QWidget, action) -> QShortcut:
 
 
 class SeekSlider(QSlider):
-    """Шкала видео: щелчок переносит ползунок под курсор, дальше его можно тянуть."""
+    """Шкала видео или громкости: щелчок переносит ползунок под курсор, дальше его можно тянуть."""
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -317,7 +374,8 @@ class Preview(QWidget):
         self.choose_button.clicked.connect(self.choose)
         layout.addWidget(self.choose_button)
         row = QHBoxLayout()
-        self.play_button = QPushButton("▶ Играть")
+        self.play_button = QPushButton()
+        show_playing(self.play_button, False)
         self.play_button.setToolTip("Пробел")
         self.play_button.clicked.connect(self.toggle)
         row.addWidget(self.play_button)
@@ -333,7 +391,7 @@ class Preview(QWidget):
         layout.addWidget(self.screen)
         sound = QHBoxLayout()
         sound.addWidget(label("Громкость предпросмотра"))
-        self.volume = QSlider(Qt.Orientation.Horizontal)
+        self.volume = SeekSlider(Qt.Orientation.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(settings.current.preview_volume)
         self.volume.setToolTip("Влияет только на предпросмотр, не на готовые клипы")
@@ -586,7 +644,7 @@ class Preview(QWidget):
                               again, max(round(whole * preview.FPS), 1))
         self._shown = 0
         self.player.start(ffmpeg, self.info, begin, self.banner_info, self.moment)
-        self.play_button.setText("■ Пауза")
+        show_playing(self.play_button, True)
 
     def _restart(self) -> None:
         if self.playing:
@@ -595,7 +653,7 @@ class Preview(QWidget):
     def stop(self) -> None:
         was_playing = self.playing
         self.player.stop()
-        self.play_button.setText("▶ Играть")
+        show_playing(self.play_button, False)
         if was_playing:
             if self._playing_frame:  # на паузе остаётся тот кадр, на котором остановились
                 self.source = self._playing_frame
