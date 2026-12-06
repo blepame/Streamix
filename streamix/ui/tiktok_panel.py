@@ -4,7 +4,7 @@ import logging
 import threading
 from pathlib import Path
 
-from PySide6.QtWidgets import QFormLayout, QHBoxLayout, QLineEdit, QPushButton
+from PySide6.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QLineEdit, QPushButton
 
 from streamix.analysis import gemini
 from streamix.sources import tiktok
@@ -50,6 +50,14 @@ class TikTokPanel:
         row.addWidget(self.connect_button)
         row.addStretch()
         form.addRow("", row)
+        self.accounts = QComboBox()
+        self.accounts.setToolTip("Подключённые аккаунты: при отправке клипа выбирается один из них")
+        self.disconnect_button = QPushButton("Отключить")
+        self.disconnect_button.clicked.connect(self.disconnect)
+        line = QHBoxLayout()
+        line.addWidget(self.accounts, 1)
+        line.addWidget(self.disconnect_button)
+        form.addRow("Аккаунты", line)
         self.status = label("", "muted")
         form.addRow("", self.status)
         self.show_state()
@@ -60,14 +68,22 @@ class TikTokPanel:
         for edit in (self.key, self.secret):
             edit.setPlaceholderText("Сохранён" if saved else "Вставьте и нажмите «Сохранить ключи»")
         waiting = self._task is not None
-        online = tiktok.connected(data)
+        listed = tiktok.names(data)
+        self.accounts.blockSignals(True)
+        self.accounts.clear()
+        for account_id, name in listed.items():
+            self.accounts.addItem(name, account_id)
+        self.accounts.blockSignals(False)
+        if not listed:
+            self.accounts.addItem("нет подключённых")
+        online = bool(listed)
         self.connect_button.setText(
-            "Отмена" if waiting else "Отключить" if online else "Подключить аккаунт"
+            "Отмена" if waiting else "Подключить ещё аккаунт" if online else "Подключить аккаунт"
         )
-        self.connect_button.setEnabled(waiting or online or saved)
+        self.connect_button.setEnabled(waiting or saved)
+        self.accounts.setEnabled(online and not waiting)
+        self.disconnect_button.setEnabled(online and not waiting)
         self.save_button.setEnabled(not waiting)
-        if online and not self.status.text():
-            self.status.setText(f"Подключён: {data.get('name') or 'аккаунт TikTok'}")
 
     def save_keys(self) -> None:
         """Пустые оба поля удаляют ключи и вход."""
@@ -91,19 +107,24 @@ class TikTokPanel:
             self._cancel.set()
             return
         self._cancel = threading.Event()
-        if tiktok.connected(tiktok.load(self.folder)):
-            self.status.setText("Отключаю…")
-            self._task = run_in_background(
-                tiktok.disconnect, lambda _: self._finish("Аккаунт отключён."), self._finish,
-                self.folder,
-            )
-        else:
-            self.status.setText("Войдите в TikTok в открывшемся браузере…")
-            self._task = run_in_background(
-                tiktok.connect,
-                lambda name: self._finish(f"Подключён: {name or 'аккаунт TikTok'}"), self._finish,
-                self.folder, self._cancel,
-            )
+        self.status.setText("Войдите нужным аккаунтом TikTok в открывшемся браузере…")
+        self._task = run_in_background(
+            tiktok.connect,
+            lambda name: self._finish(f"Подключён: {name or 'аккаунт TikTok'}"), self._finish,
+            self.folder, self._cancel,
+        )
+        self.show_state()
+
+    def disconnect(self) -> None:
+        account_id = self.accounts.currentData()
+        if self._task or not account_id:
+            return
+        self._cancel = threading.Event()
+        self.status.setText("Отключаю…")
+        self._task = run_in_background(
+            tiktok.disconnect, lambda _: self._finish("Аккаунт отключён."), self._finish,
+            self.folder, tiktok._open, account_id,
+        )
         self.show_state()
 
     def _finish(self, message: str) -> None:

@@ -50,10 +50,20 @@ class TikTokError(Exception):
 
 # --- хранение
 
+def _migrated(data: dict) -> dict:
+    """Файл до 0.5.5 хранил один аккаунт прямо в корне: переносим его в список."""
+    if "accounts" not in data and data.get("refresh_token"):
+        old = {key: data.pop(key) for key in ("access_token", "refresh_token", "expires_at", "name")
+               if key in data}
+        data["accounts"] = [{"id": "legacy", **old}]
+        data["last"] = "legacy"
+    return data
+
+
 def load(folder: Path) -> dict:
     try:
         data = json.loads(gemini._crypt((folder / FILE).read_bytes(), protect=False))
-        return data if isinstance(data, dict) else {}
+        return _migrated(data) if isinstance(data, dict) else {}
     except (OSError, ValueError, gemini.AiError):
         return {}
 
@@ -69,8 +79,42 @@ def save(folder: Path, data: dict) -> None:
     temporary.replace(path)
 
 
+def accounts(data: dict) -> list[dict]:
+    """Подключённые аккаунты: у каждого свой id, имя и токены."""
+    return [a for a in data.get("accounts") or [] if isinstance(a, dict) and a.get("refresh_token")]
+
+
 def connected(data: dict) -> bool:
-    return bool(data.get("refresh_token"))
+    return bool(accounts(data))
+
+
+def names(data: dict) -> dict[str, str]:
+    """id аккаунта -> имя для списка; одинаковые имена различаются номером."""
+    result: dict[str, str] = {}
+    for number, account in enumerate(accounts(data), 1):
+        name = account.get("name") or f"Аккаунт {number}"
+        result[account["id"]] = f"{name} ({number})" if name in result.values() else name
+    return result
+
+
+def pick(data: dict, account_id: str = "") -> dict:
+    """Аккаунт по id, иначе последний использованный, иначе первый."""
+    found = accounts(data)
+    if not found:
+        raise TikTokError("Аккаунт TikTok не подключён: Настройки → TikTok.")
+    for wanted in (account_id, data.get("last")):
+        for account in found:
+            if wanted and account["id"] == wanted:
+                return account
+    return found[0]
+
+
+def remember(folder: Path, account_id: str) -> None:
+    """Запоминает, в какой аккаунт отправляли в последний раз."""
+    data = load(folder)
+    if data.get("last") != account_id and any(a.get("id") == account_id for a in accounts(data)):
+        data["last"] = account_id
+        save(folder, data)
 
 
 # --- запросы
@@ -129,17 +173,16 @@ def _json_call(url: str, token: str, body: dict, opener: Callable) -> dict:
     }).get("data") or {}
 
 
-def access_token(folder: Path, opener: Callable = _open) -> str:
+def access_token(folder: Path, opener: Callable = _open, account_id: str = "") -> str:
     data = load(folder)
-    if not connected(data):
-        raise TikTokError("Аккаунт TikTok не подключён: Налаштунки → TikTok.")
-    if data.get("expires_at", 0) - time.time() < 120:
-        data.update(_token({
+    account = pick(data, account_id)
+    if account.get("expires_at", 0) - time.time() < 120:
+        account.update(_token({
             "client_key": data["client_key"], "client_secret": data["client_secret"],
-            "grant_type": "refresh_token", "refresh_token": data["refresh_token"],
+            "grant_type": "refresh_token", "refresh_token": account["refresh_token"],
         }, opener))
         save(folder, data)  # старый refresh_token после обновления не действует
-    return data["access_token"]
+    return account["access_token"]
 
 
 # --- вход
@@ -199,37 +242,46 @@ def connect(folder: Path, cancel: threading.Event, opener: Callable = _open,
     if "code" not in answer:
         reason = answer.get("error_description") or answer.get("error") or "доступ не выдан"
         raise TikTokError(f"Вход не выполнен: {reason}")
-    data.update(_token({
+    token = _token({
         "client_key": data["client_key"], "client_secret": data["client_secret"],
         "code": answer["code"], "grant_type": "authorization_code",
         "redirect_uri": redirect, "code_verifier": verifier,
-    }, opener))
-    data["name"] = ""
-    save(folder, data)
+    }, opener)
+    open_id = name = ""
     try:
         user = _call(f"{API}/user/info/?fields=open_id,display_name", opener,
-                     headers={"Authorization": f"Bearer {data['access_token']}"})
-        data["name"] = str(user["data"]["user"].get("display_name", ""))
-        save(folder, data)
+                     headers={"Authorization": f"Bearer {token['access_token']}"})
+        info = user["data"]["user"]
+        open_id, name = str(info.get("open_id", "")), str(info.get("display_name", ""))
     except (TikTokError, KeyError, TypeError, AttributeError) as error:
         log.warning("Имя аккаунта TikTok не получено: %s", error)
-    return data["name"]
+    account = {"id": open_id or "acc-" + secrets.token_hex(4), "name": name, **token}
+    # тот же аккаунт при повторном входе обновляется, а не дублируется
+    data["accounts"] = [a for a in data.get("accounts") or [] if a.get("id") != account["id"]]
+    data["accounts"].append(account)
+    data["last"] = account["id"]
+    save(folder, data)
+    return name
 
 
-def disconnect(folder: Path, opener: Callable = _open) -> None:
-    """Отзывает доступ и забывает токены; ключ и секрет приложения остаются."""
+def disconnect(folder: Path, opener: Callable = _open, account_id: str = "") -> None:
+    """Отзывает доступ и забывает токены аккаунта (без id — всех); ключи приложения остаются."""
     data = load(folder)
-    if data.get("access_token"):
+    leaving = [a for a in accounts(data) if not account_id or a["id"] == account_id]
+    for account in leaving:
         try:
-            _token_fields = {"client_key": data["client_key"],
-                             "client_secret": data["client_secret"],
-                             "token": data["access_token"]}
-            _call(f"{API}/oauth/revoke/", opener,
-                  urllib.parse.urlencode(_token_fields).encode(),
+            fields = {"client_key": data["client_key"], "client_secret": data["client_secret"],
+                      "token": account["access_token"]}
+            _call(f"{API}/oauth/revoke/", opener, urllib.parse.urlencode(fields).encode(),
                   {"Content-Type": "application/x-www-form-urlencoded"})
-        except TikTokError as error:
+        except (TikTokError, KeyError) as error:
             log.warning("Доступ TikTok не отозван: %s", error)
-    save(folder, {k: data[k] for k in ("client_key", "client_secret") if k in data})
+    left = [a for a in data.get("accounts") or [] if a not in leaving]
+    kept = {k: data[k] for k in ("client_key", "client_secret") if k in data}
+    if left:
+        kept["accounts"] = left
+        kept["last"] = data["last"] if any(a["id"] == data.get("last") for a in left) else left[0]["id"]
+    save(folder, kept)
 
 
 # --- загрузка
@@ -258,7 +310,8 @@ class _Counted(io.BytesIO):
 
 def upload_draft(folder: Path, video: Path, opener: Callable = _open,
                  pause: Callable = time.sleep,
-                 on_progress: Callable[[int], None] = lambda percent: None) -> str:
+                 on_progress: Callable[[int], None] = lambda percent: None,
+                 account_id: str = "") -> str:
     """Кладёт клип в черновики и возвращает сообщение о том, что получилось."""
     try:
         size = video.stat().st_size
@@ -266,7 +319,7 @@ def upload_draft(folder: Path, video: Path, opener: Callable = _open,
         raise TikTokError("Файл клипа не найден.") from None
     if not size:
         raise TikTokError("Файл клипа пуст.")
-    token = access_token(folder, opener)
+    token = access_token(folder, opener, account_id)
     parts = chunks(size)
     started = _json_call(f"{API}/post/publish/inbox/video/init/", token, {"source_info": {
         "source": "FILE_UPLOAD", "video_size": size,
