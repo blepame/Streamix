@@ -12,6 +12,7 @@ from streamix.clips import smart
 from streamix.clips.banner import Banner, banner_graph
 from streamix.clips.composer import filter_graph
 from streamix.clips.presets import Preset
+from streamix.clips.title import save_title
 from streamix.core.environment import NO_WINDOW, nvenc_works
 from streamix.media.ts import av_shift, is_ts, repack
 from streamix.media.probe import MediaError, MediaInfo, probe
@@ -20,9 +21,9 @@ from streamix.media.runner import run_ffmpeg
 log = logging.getLogger(__name__)
 
 VIDEO_ARGS = {
-    "nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21",
-              "-b:v", "0", "-maxrate", "16M", "-bufsize", "32M"],
-    "software": ["-c:v", "libx264", "-preset", "medium", "-crf", "19"],
+    "nvenc": ["-c:v", "h264_nvenc", "-preset", "p6", "-rc", "vbr", "-cq", "17",
+              "-b:v", "0", "-maxrate", "24M", "-bufsize", "48M"],
+    "software": ["-c:v", "libx264", "-preset", "medium", "-crf", "16"],
 }
 THUMBNAIL_DIR = ".thumbnails"
 
@@ -30,6 +31,7 @@ THUMBNAIL_DIR = ".thumbnails"
 def build_command(
     ffmpeg: str, info: MediaInfo, start: float, duration: float,
     output: Path, preset: Preset, encoder: str, banner: Banner | None = None,
+    title: Path | None = None, camera: Path | None = None, plain: bool = False,
 ) -> tuple[list[str], float]:
     """Команда и длительность результата."""
     fps = min(info.fps, 60.0) if info.fps >= 1 else 30.0
@@ -39,14 +41,35 @@ def build_command(
         command += ["-t", f"{duration + 1:.3f}"]
     command += ["-i", str(info.path)]
     total = duration
+
+    # входы после видео идут по порядку: баннер, заголовок, картинка вместо камеры
+    title_number = 1 + bool(banner)
+    camera_number = title_number + bool(title)
+    camera_label = f"[{camera_number}:v]" if camera else ""
+
+    def framed(output: str) -> str:
+        """Кадр 9:16, поверх него заголовок (под баннером)."""
+        if plain:  # исходный кадр как есть, только пикселы, понятные TikTok
+            return f"[0:v:0]setsar=1,format=yuv420p{output}"
+        if not title:
+            return filter_graph(preset, output=output, camera_image=camera_label)
+        shown = f":enable='lte(t,{preset.title_seconds:g})'" if preset.title_seconds else ""
+        return (filter_graph(preset, output="[framed]", camera_image=camera_label)
+                + f";[framed][{title_number}:v]overlay=0:0{shown},format=yuv420p{output}")
+
     if banner:
         command += ["-i", str(banner.info.path)]
+    if title:
+        command += ["-i", str(title)]
+    if camera:  # неподвижная картинка: ограничена по длине, иначе кодирование не кончится
+        command += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{duration + 1:.3f}",
+                    "-i", str(camera)]
+    if banner:
         extension, total = banner_graph(banner, duration, fps, info.has_audio)
-        graph = filter_graph(preset, output="[base]") + ";" + extension
+        graph = framed("[base]") + ";" + extension
         command += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
     else:
-        command += ["-t", f"{duration:.3f}", "-filter_complex", filter_graph(preset),
-                    "-map", "[v]"]
+        command += ["-t", f"{duration:.3f}", "-filter_complex", framed("[v]"), "-map", "[v]"]
         if info.has_audio:
             command += ["-map", "0:a:0"]
         if info.fps > 60:
@@ -90,7 +113,7 @@ def export_clip(
     output: Path, preset: Preset, encoder_setting: str = "auto",
     cancel: threading.Event | None = None,
     on_progress: Callable[[float], None] | None = None,
-    banner: Banner | None = None,
+    banner: Banner | None = None, plain: bool = False,
 ) -> str:
     """Создаёт клип и возвращает использованный кодировщик: nvenc или software.
 
@@ -119,13 +142,26 @@ def export_clip(
     partial = output.with_name(output.stem + ".part.mp4")
     repacked = output.with_name(output.stem + ".repack.part.mp4")
     from_ts = is_ts(info.path)
+    title = output.with_name(output.stem + ".title.part.png")
     try:
         if from_ts:  # иначе картинка отстанет от звука, см. media/ts.py
             info = replace(info, path=repack(ffmpeg, info.path, repacked, info.duration, cancel))
-        preset = smart.resolve(preset, ffmpeg, info, start, duration, cancel)
+        if not plain:
+            preset = smart.resolve(preset, ffmpeg, info, start, duration, cancel)
+        camera = None
+        if not plain and preset.mode == "game_cam" and preset.cam_image:
+            if Path(preset.cam_image).is_file():
+                camera = Path(preset.cam_image)
+            else:  # клип важнее картинки: берём камеру из кадра
+                log.warning("Картинка вместо камеры не найдена, беру камеру из кадра: %s",
+                            preset.cam_image)
+        has_title = not plain and save_title(preset, title)
+        if preset.title and not has_title and not plain:
+            raise MediaError("Не удалось нарисовать заголовок клипа.")
         for encoder in encoders:
             command, total = build_command(
-                ffmpeg, info, start, duration, partial, preset, encoder, banner
+                ffmpeg, info, start, duration, partial, preset, encoder, banner,
+                title if has_title else None, camera, plain,
             )
             try:
                 run_ffmpeg(command, total, cancel, on_progress)
@@ -145,3 +181,4 @@ def export_clip(
     finally:
         partial.unlink(missing_ok=True)
         repacked.unlink(missing_ok=True)
+        title.unlink(missing_ok=True)

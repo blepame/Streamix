@@ -84,15 +84,7 @@ class PresetsPage(Page):
         row.addWidget(new)
         row.addWidget(self.delete)
         left.addLayout(row)
-        self.hint = label("", "muted")
-        left.addWidget(self.hint)
-        self._show_hint()
-
-        self.controls = FrameControls()
-        self.controls.changed.connect(self._edited)
-        self.sliders = self.controls.sliders
-        left.addWidget(self.controls)
-
+        # Кнопка сразу под пресетом: под настройками она уезжала за край окна.
         save_row = QHBoxLayout()
         save = QPushButton("Сохранить")
         save.setObjectName("primary")
@@ -101,6 +93,16 @@ class PresetsPage(Page):
         self.status = label("", "muted")
         save_row.addWidget(self.status, 1)
         left.addLayout(save_row)
+        self.hint = label("", "muted")
+        left.addWidget(self.hint)
+        self._show_hint()
+
+        self.controls = FrameControls()
+        self.controls.set_clip_length(settings.current.clip_max_seconds)
+        self.controls.changed.connect(self._edited)
+        self.sliders = self.controls.sliders
+        left.addWidget(self.controls)
+
         left.addStretch()
 
         right = QVBoxLayout()
@@ -511,6 +513,7 @@ class PresetsPage(Page):
         self._fill_names(name if name in BUILTIN_NAMES else self.manager.names()[0])
 
     def refresh(self) -> None:
+        self.controls.set_clip_length(self.settings.current.clip_max_seconds)
         self._fill_streamers()
         self._apply_banner()
         self.preview.redraw()

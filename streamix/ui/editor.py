@@ -122,6 +122,7 @@ class ClipEditor(QDialog):
         self.preview.set_preset(self.controls.preset)
         self._apply_banner()
         self.length_info.setText(f"{self.clip['source_duration']:.1f} с")
+        self.controls.set_clip_length(self.clip["source_duration"])
         self.preview.load(
             Path(self.clip["source_path"]),
             (self.clip["source_start"], self.clip["source_duration"]),
@@ -136,6 +137,7 @@ class ClipEditor(QDialog):
     def _trim_changed(self, *_) -> None:
         start, length = self._bounds()
         self.length_info.setText(f"{length:.1f} с")
+        self.controls.set_clip_length(length)
         self.preview.set_range((start, length))
 
     def _apply_banner(self, *_) -> None:

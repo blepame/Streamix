@@ -4,12 +4,15 @@
 ползунки двигают картинку без повторного запуска FFmpeg.
 """
 
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 
 from streamix.clips.presets import Preset
+from streamix.clips.title import title_image
 
 WIDTH, HEIGHT = 540, 960  # половина клипа 1080×1920
 
@@ -42,6 +45,20 @@ def placeholder() -> QImage:
     painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "Образец кадра стрима 16:9")
     painter.end()
     return image
+
+
+@lru_cache(maxsize=4)
+def _load(path: str, modified: float) -> QImage | None:
+    image = QImage(path)
+    return None if image.isNull() else image
+
+
+def _picture(path: str) -> QImage | None:
+    """Картинка вместо камеры; файл перечитывается, если его заменили."""
+    try:
+        return _load(path, os.stat(path).st_mtime) if path else None
+    except OSError:
+        return None
 
 
 def _region(image: QImage, left: float, top: float, width: float, height: float) -> QRectF:
@@ -82,8 +99,12 @@ def compose(
                             WIDTH, camera_height)
             game = QRectF(0, camera_height if preset.cam_on_top else 0,
                           WIDTH, HEIGHT - camera_height)
-            _fill(painter, source, _region(source, preset.cam_left, preset.cam_top,
-                                           preset.cam_width, preset.cam_height), camera)
+            picture = _picture(preset.cam_image)
+            if picture is not None:
+                _fill(painter, picture, QRectF(picture.rect()), camera)
+            else:
+                _fill(painter, source, _region(source, preset.cam_left, preset.cam_top,
+                                               preset.cam_width, preset.cam_height), camera)
             _fill(painter, source, region, game, preset.zoom, preset.x, preset.y)
         else:
             if preset.background == "blur":
@@ -101,6 +122,9 @@ def compose(
             width, height = region.width() * scale, region.height() * scale
             painter.drawImage(QRectF((WIDTH - width) * preset.x, (HEIGHT - height) * preset.y,
                                      width, height), source, region)
+    title = title_image(preset)
+    if title is not None:
+        painter.drawImage(full, title)
     if banner is not None and placement is not None:
         scale = min(WIDTH * placement.width / banner.width(),
                     HEIGHT * placement.height / banner.height())

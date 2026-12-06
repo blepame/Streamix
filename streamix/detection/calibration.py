@@ -93,6 +93,16 @@ def describe(database, streamer: str = "") -> str:
     return f"{streamer}, своей настройки пока нет. {progress} Действует общая. {shared}"
 
 
+def brief(text: str) -> str:
+    """Одна короткая фраза из describe() для шапки списка."""
+    text = text.replace(
+        ". Пока по ним не получается угадывать лучше случайного, оценка не меняется",
+        ", на оценку пока не влияют",
+    )
+    first, _, rest = text.partition(". ")
+    return first + "." if rest else first
+
+
 class Calibrator:
     """Без обученных весов возвращает события без изменений."""
 

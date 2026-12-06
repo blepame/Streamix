@@ -19,6 +19,7 @@ from streamix.core.settings import LIMITS, SettingsManager
 from streamix.ui import animations
 from streamix.ui.cleanup_panel import CleanupPanel
 from streamix.ui.pages.common import Page, card, label
+from streamix.ui.tiktok_panel import TikTokPanel
 from streamix.ui.theme import DEFAULT_THEME, THEMES, apply_theme
 
 log = logging.getLogger(__name__)
@@ -104,6 +105,13 @@ class SettingsPage(Page):
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
         self.keep_sources.setToolTip("Примерно 20–40 МБ на клип в папке .sources")
         clips.addRow("Редактор клипов", self.keep_sources)
+        self.without_preset = QCheckBox("Показывать видео без пресета")
+        self.without_preset.setToolTip(
+            "Клипы в просмотре идут прямо из исходника (папка .sources), без кадрирования. "
+            "При отправке в TikTok программа спросит, загрузить с пресетом (откроется "
+            "редактор) или без него. Работает для клипов, у которых сохранён исходник."
+        )
+        clips.addRow("Просмотр клипов", self.without_preset)
         self.require_evidence = QCheckBox("Только при смехе, крике или реакции чата")
         self.require_evidence.setToolTip(
             "Без галочки клипом станет и просто громкий момент: клипов больше, но случайных тоже."
@@ -131,6 +139,8 @@ class SettingsPage(Page):
         for group in (clips_card, select_card, extra_card):
             self.body.addWidget(group)
         self._add_ai()
+        self.tiktok = TikTokPanel(self._key_folder)
+        self.body.addWidget(self.tiktok.frame)
         self._add_updates()
 
         self.status = label("Изменения сохраняются автоматически.", "muted")
@@ -251,7 +261,7 @@ class SettingsPage(Page):
             box.valueChanged.connect(self._changed)
         self.encoder_box.currentIndexChanged.connect(self._changed)
         self.scoring_box.currentIndexChanged.connect(self._changed)
-        for check in (self.keep_sources, self.require_evidence, self.per_streamer,
+        for check in (self.keep_sources, self.without_preset, self.require_evidence, self.per_streamer,
                       self.save_links, self.speech_text):
             check.toggled.connect(self._changed)
         for edit in (self.library_edit, self.ffmpeg_edit):
@@ -307,6 +317,7 @@ class SettingsPage(Page):
         self.library_edit.setText(current.library_root)
         self.ffmpeg_edit.setText(current.ffmpeg_dir)
         self.keep_sources.setChecked(current.keep_sources)
+        self.without_preset.setChecked(current.show_without_preset)
         self.require_evidence.setChecked(current.require_evidence)
         self.per_streamer.setChecked(current.per_streamer)
         self.save_links.setChecked(current.save_links)
@@ -340,6 +351,7 @@ class SettingsPage(Page):
                 encoder=self.encoder_box.currentData(),
                 scoring_mode=self.scoring_box.currentData(),
                 keep_sources=self.keep_sources.isChecked(),
+                show_without_preset=self.without_preset.isChecked(),
                 require_evidence=self.require_evidence.isChecked(),
                 per_streamer=self.per_streamer.isChecked(),
                 save_links=self.save_links.isChecked(),

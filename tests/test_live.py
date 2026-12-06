@@ -173,6 +173,33 @@ class LiveSessionTest(unittest.TestCase):
         database.close()
         self.assertEqual(list((self.folder / "library" / BUFFER_DIR).iterdir()), [])
 
+    def test_threshold_applies_to_final_chat_score(self):
+        """В режиме «Смех в чате» клип с итоговой оценкой ниже порога не вырезается."""
+        from unittest import mock
+
+        laughing = [ChatMessage(80 + i * 0.2, f"user{i}", "АХАХАХАХ") for i in range(15)]
+        for final, expected in ((30, 0), (70, 1)):
+            with self.subTest(final=final), mock.patch("streamix.live.chat_score",
+                                                       lambda score, features: final):
+                chat = FakeChat(laughing)
+                chat.total = len(laughing)
+                folder = self.folder / f"run{final}"
+                folder.mkdir()
+                settings = Settings(library_root=str(folder), scoring_mode="chat",
+                                    interest_threshold=50)
+                saved = []
+                report = LiveSession(
+                    FFMPEG, FFPROBE, "sky", settings, Preset(), folder / "db.sqlite",
+                    threading.Event(), lambda s: None, saved.append,
+                ).run(self.stream("0"), chat)
+                self.assertEqual(report.saved, expected, report.message)
+                if expected:
+                    database = Database(folder / "db.sqlite")
+                    (row,) = database.report_rows()
+                    database.close()
+                    self.assertEqual(row["score"], final)
+                    self.assertEqual(json.loads(row["metrics"])["classic_score"], 100)
+
     def test_deleted_recording_is_not_used(self):
         folder = self.folder / "buffer"
         folder.mkdir()

@@ -121,11 +121,26 @@ class LibraryTest(unittest.TestCase):
         remove_stale_buffers(self.folder / "buffers")
         self.assertEqual([p.name for p in (self.folder / "buffers").iterdir()], ["fresh"])
 
+    def test_calibration_header_is_one_phrase(self):
+        from streamix.detection.calibration import brief
+
+        self.assertEqual(
+            brief("Ответов: 40. Пока по ним не получается угадывать лучше случайного, "
+                  "оценка не меняется."),
+            "Ответов: 40, на оценку пока не влияют.",
+        )
+        self.assertEqual(brief("Оценка подстраивается по 40 ответам (на проверке угадано 70%)."),
+                         "Оценка подстраивается по 40 ответам (на проверке угадано 70%).")
+        self.assertEqual(brief("nick, своя настройка. Оценка подстраивается."),
+                         "nick, своя настройка.")
+
     @unittest.skipUnless(HAS_QT and FFMPEG, "нужны PySide6 и FFmpeg")
     def test_viewer_plays_to_the_end(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QThreadPool
         from PySide6.QtWidgets import QApplication
 
+        from streamix.media.probe import MediaError
         from streamix.ui.viewer import ClipViewer
 
         app = QApplication.instance() or QApplication([])
@@ -135,12 +150,76 @@ class LibraryTest(unittest.TestCase):
                         "-pix_fmt", "yuv420p", str(path)], check=True)
         settings = SettingsManager(self.folder / "settings.json")
         settings.update(preview_volume=0)
-        viewer = ClipViewer(settings, path)
+        still = self.folder / "still.png"
+        subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-frames:v", "1", str(still)],
+                       check=True)
+        viewer = ClipViewer(settings, path, still=str(still))
+        # Окно готово сразу: картинка на месте, видео ещё читается, пробел ничего не ломает.
+        self.assertIsNone(viewer.info)
+        self.assertIsNotNone(viewer.screen_view.image)
+        self.assertFalse(viewer.button.isEnabled())
+        viewer.toggle()
         started = time.time()
-        while viewer.player.cancel is not None:
+        while viewer.info is None or viewer.player.cancel is not None:
             self.assertLess(time.time() - started, 30)
             app.processEvents()
             time.sleep(0.01)
         self.assertEqual(viewer.position.value(), 20)
         self.assertIsNotNone(viewer.screen_view.image)
         viewer.done(0)
+
+        closed = ClipViewer(settings, path)  # закрыли раньше, чем прочитался файл
+        closed.done(0)
+        self.assertTrue(QThreadPool.globalInstance().waitForDone(30000))
+        app.processEvents()
+        self.assertIsNone(closed.player.cancel)
+        with self.assertRaises(MediaError):
+            ClipViewer(settings, self.folder / "missing.mp4")
+
+    @unittest.skipUnless(HAS_QT and FFMPEG, "нужны PySide6 и FFmpeg")
+    def test_viewer_without_preset_plays_only_the_clip_range(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from streamix.ui.viewer import ClipViewer
+
+        app = QApplication.instance() or QApplication([])
+        source = self.folder / "source.mp4"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=640x360:rate=30", "-f", "lavfi", "-i", "sine", "-t", "6",
+                        "-pix_fmt", "yuv420p", str(source)], check=True)
+        settings = SettingsManager(self.folder / "settings.json")
+        self.assertFalse(settings.current.show_without_preset)
+        settings.update(preview_volume=0, show_without_preset=True)
+        self.assertTrue(SettingsManager(self.folder / "settings.json").current.show_without_preset)
+        viewer = ClipViewer(settings, source, window=(2.0, 3.0), title="клип (без пресета)")
+        self.assertEqual(viewer.windowTitle(), "клип (без пресета)")
+        started = time.time()
+        while viewer.info is None or viewer.player.cancel is not None:
+            self.assertLess(time.time() - started, 30)
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(viewer.total, 3.0)
+        self.assertEqual(viewer.position.maximum(), 30)
+        self.assertEqual(viewer.position.value(), 30)
+        self.assertEqual((viewer.screen_view.width(), viewer.screen_view.height()), (540, 304))
+        viewer.done(0)
+
+    @unittest.skipUnless(FFMPEG, "нужен FFmpeg")
+    def test_plain_export_keeps_the_source_frame(self):
+        from streamix.clips.exporter import export_clip
+        from streamix.clips.presets import Preset
+        from streamix.media.probe import probe
+
+        ffprobe = find_tool("ffprobe")
+        source = self.folder / "source.mp4"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=640x360:rate=30", "-f", "lavfi", "-i", "sine", "-t", "5",
+                        "-pix_fmt", "yuv420p", str(source)], check=True)
+        output = self.folder / "plain.mp4"
+        export_clip(FFMPEG, ffprobe, probe(ffprobe, source), 1.0, 2.0, output,
+                    Preset(mode="game_cam", title="не должно быть видно"), "software", plain=True)
+        result = probe(ffprobe, output)
+        self.assertEqual((result.width, result.height), (640, 360))
+        self.assertAlmostEqual(result.duration, 2.0, delta=0.3)
+        self.assertTrue(result.has_audio)

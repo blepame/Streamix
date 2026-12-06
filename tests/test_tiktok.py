@@ -1,0 +1,143 @@
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from streamix.sources import tiktok
+from streamix.ui.tiktok_panel import TikTokPanel
+
+app = QApplication.instance() or QApplication([])
+
+
+def answers(*items, seen=None):
+    """Подмена сети: по ответу на запрос."""
+    queue = list(items)
+
+    def opener(request):
+        if seen is not None:
+            seen.append(request)
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return io.BytesIO(json.dumps(item).encode())
+    return opener
+
+
+TOKEN = {"access_token": "a1", "refresh_token": "r1", "expires_in": 7200}
+OK = {"code": "ok"}
+
+
+class TikTokTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+
+    def keys(self, **extra):
+        tiktok.save(self.folder, {"client_key": "KEY123", "client_secret": "SECRET456", **extra})
+
+    def test_secrets_are_encrypted_on_disk(self):
+        self.keys()
+        raw = (self.folder / tiktok.FILE).read_bytes()
+        self.assertNotIn(b"SECRET456", raw)
+        self.assertEqual(tiktok.load(self.folder)["client_secret"], "SECRET456")
+        tiktok.save(self.folder, {})
+        self.assertFalse((self.folder / tiktok.FILE).exists())
+
+    def test_login_through_local_callback(self):
+        self.keys()
+        seen, opened = [], []
+
+        def browser(url):
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            opened.append(query)
+
+            def answer():
+                for state in ("чужой", query["state"]):
+                    target = query["redirect_uri"] + "?" + urllib.parse.urlencode(
+                        {"code": "c1", "state": state})
+                    try:
+                        urllib.request.urlopen(target, timeout=5).read()
+                    except urllib.error.HTTPError:
+                        pass
+            threading.Thread(target=answer, daemon=True).start()
+
+        opener = answers(TOKEN, {"data": {"user": {"display_name": "Имя"}}, "error": OK}, seen=seen)
+        name = tiktok.connect(self.folder, threading.Event(), opener, browser, seconds=20)
+        self.assertEqual(name, "Имя")
+        self.assertEqual(opened[0]["scope"], "user.info.basic,video.upload")
+        self.assertEqual(len(opened[0]["code_challenge"]), 64)  # hex
+        sent = dict(urllib.parse.parse_qsl(seen[0].data.decode()))
+        self.assertEqual(sent["redirect_uri"], opened[0]["redirect_uri"])
+        self.assertEqual(sent["code"], "c1")
+        self.assertTrue(tiktok.connected(tiktok.load(self.folder)))
+
+    def test_login_can_be_cancelled(self):
+        self.keys()
+        cancel = threading.Event()
+        with self.assertRaises(tiktok.TikTokError):
+            tiktok.connect(self.folder, cancel, answers(), lambda _: cancel.set(), seconds=20)
+
+    def test_expired_token_is_refreshed_and_saved(self):
+        self.keys(access_token="old", refresh_token="r0", expires_at=0)
+        new = {**TOKEN, "refresh_token": "r2"}
+        self.assertEqual(tiktok.access_token(self.folder, answers(new)), "a1")
+        self.assertEqual(tiktok.load(self.folder)["refresh_token"], "r2")
+
+    def test_upload_to_inbox(self):
+        self.keys(access_token="a1", refresh_token="r1", expires_at=4e10)
+        video = self.folder / "clip.mp4"
+        video.write_bytes(b"0123456789")
+        seen, done = [], []
+        opener = answers(
+            {"data": {"publish_id": "p", "upload_url": "https://upload.example/x"}, "error": OK},
+            {}, {"data": {"status": "SEND_TO_USER_INBOX"}, "error": OK}, seen=seen,
+        )
+        self.assertIn("Входящих", tiktok.upload_draft(
+            self.folder, video, opener, lambda _: None, done.append))
+        self.assertEqual(seen[1].get_method(), "PUT")
+        self.assertEqual(seen[1].get_header("Content-range"), "bytes 0-9/10")
+        self.assertEqual(seen[1].data.read(), b"0123456789")
+        self.assertEqual(done, [100, 100])
+
+    def test_api_error_is_explained(self):
+        self.keys(access_token="a1", refresh_token="r1", expires_at=4e10)
+        video = self.folder / "clip.mp4"
+        video.write_bytes(b"x")
+        body = json.dumps({"error": {"code": "spam_risk_too_many_pending_share"}}).encode()
+        error = urllib.error.HTTPError("u", 403, "no", {}, io.BytesIO(body))
+        with self.assertRaisesRegex(tiktok.TikTokError, "черновиков"):
+            tiktok.upload_draft(self.folder, video, answers(error), lambda _: None)
+
+    def test_chunks_cover_the_file(self):
+        mb = 1024 ** 2
+        self.assertEqual(tiktok.chunks(64 * mb), [(0, 64 * mb - 1)])
+        parts = tiktok.chunks(100 * mb + 5)
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[-1][1], 100 * mb + 4)
+        self.assertTrue(all(a[1] + 1 == b[0] for a, b in zip(parts, parts[1:])))
+
+    def test_panel_saves_keys(self):
+        panel = TikTokPanel(self.folder)
+        self.assertFalse(panel.connect_button.isEnabled())
+        panel.key.setText("KEY123")
+        panel.save_keys()
+        self.assertFalse((self.folder / tiktok.FILE).exists())
+        panel.secret.setText("SECRET456")
+        panel.save_keys()
+        self.assertTrue(panel.connect_button.isEnabled())
+        self.assertEqual(panel.secret.text(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

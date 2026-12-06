@@ -34,8 +34,8 @@ class Theme:
 
 THEMES = {
     "classic": Theme(
-        "Классическая", "#161616", "#0e0e0e", "#1e1e1e", "#111111", "#2c2c2c", "#323232",
-        "#eeeeee", "#9e9e9e", "#f2f2f2", "#111111", "#bdbdbd", "#111111",
+        "Классическая", "#000000", "#0f0f0f", "#000000", "#000000", "#191919", "#424242",
+        "#ffffff", "#aaaaaa", "#ffffff", "#000000", "#ffffff", "#000000",
     ),
     "cyberpunk": Theme(
         "Киберпанк", "#171717", "#101010", "#1f2a25", "#121212", "#365447", "#365447",
@@ -47,7 +47,7 @@ THEMES = {
     ),
     "violet": Theme(
         "Фиолетово", "#000000", "#0a0612", "#120c20", "#080510", "#241843", "#33215e",
-        "#f4f0ff", "#a89cc8", "#7027ff", "#ffffff", "#d8ff00", "#000000",
+        "#f4f0ff", "#a89cc8", "#7027ff", "#ffffff", "#ffffff", "#000000",
     ),
     "grunge": Theme(
         "Грязнулька", "#f5f0dc", "#171717", "#fffbea", "#fffdf2", "#e6dfc4", "#171717",
@@ -200,6 +200,8 @@ QListWidget#clips::item {{ background: {t.surface}; border: 2px solid {t.surface
     border-radius: 3px; }}
 QListWidget#clips::item:hover {{ border-color: {t.muted}; }}
 QListWidget#clips::item:selected {{ background: {t.surface}; border-color: {t.accent}; }}
+QLabel#tag {{ background: {t.field}; border: 1px solid {t.border}; border-radius: 2px;
+    padding: 0 3px; font-size: 8pt; color: {t.muted}; }}
 QLabel#thumb {{ background: {t.field}; color: {t.muted}; }}
 QLabel#badge {{ padding: 2px 8px; border-radius: 2px; font-weight: 600; }}
 QLabel#badge[level="high"] {{ background: #1f7a49; color: #ffffff; }}
