@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from streamix.clips.banner import banner_from_settings
+from streamix.clips.banner import banner_from_settings, keying_from_settings
 from streamix.clips.exporter import export_clip, make_thumbnail
 from streamix.clips.presets import Preset, PresetManager
 from streamix.core.database import Database
@@ -148,6 +148,7 @@ class ClipEditor(QDialog):
             Placement(current.banner_width / 100, current.banner_height / 100,
                       current.banner_x / 100, current.banner_y / 100),
             current.banner_moment / 100,
+            keying_from_settings(current), float(current.banner_still_seconds),
         )
 
     def _busy(self, busy: bool) -> None:

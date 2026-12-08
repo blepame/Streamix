@@ -9,6 +9,9 @@ from pathlib import Path
 from streamix.core.environment import NO_WINDOW
 
 
+IMAGES = {"png", "mjpeg", "webp", "bmp", "tiff"}
+
+
 class MediaError(Exception):
     """Ошибка с сообщением, понятным пользователю."""
 
@@ -22,6 +25,7 @@ class MediaInfo:
     fps: float
     video_codec: str
     audio_codec: str | None
+    alpha: bool = False  # у кадров свой прозрачный фон
 
     @property
     def has_audio(self) -> bool:
@@ -55,8 +59,11 @@ def parse_probe(path: Path, data: dict) -> MediaInfo:
         raise MediaError("В файле нет видеодорожки.")
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     try:
-        duration = float(data.get("format", {}).get("duration") or video.get("duration"))
         width, height = int(video["width"]), int(video["height"])
+        duration = data.get("format", {}).get("duration") or video.get("duration")
+        # У картинки нет длительности: длина 0 означает неподвижный кадр.
+        duration = 0.0 if duration in (None, "N/A") and video.get("codec_name") in IMAGES \
+            else float(duration)
     except (KeyError, TypeError, ValueError) as error:
         raise MediaError("Не удалось определить длительность или размер кадра.") from error
     rotation = next(
@@ -70,5 +77,13 @@ def parse_probe(path: Path, data: dict) -> MediaInfo:
         fps = 0.0
     return MediaInfo(
         path, duration, width, height, fps, video.get("codec_name", "?"),
-        audio.get("codec_name", "?") if audio else None,
+        audio.get("codec_name", "?") if audio else None, has_alpha(video),
     )
+
+
+def has_alpha(video: dict) -> bool:
+    """Формат кадра с альфа-каналом; WebM хранит альфу отдельно и отмечает её тегом."""
+    pixels = str(video.get("pix_fmt", ""))
+    tags = {str(k).lower(): str(v) for k, v in (video.get("tags") or {}).items()}
+    return (pixels.startswith(("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya"))
+            or tags.get("alpha_mode") == "1")

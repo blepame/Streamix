@@ -173,7 +173,7 @@ def process_video(
                     lambda p: on_progress(stage, 0.6 + 0.4 * (number + p) / len(clips)),
                     banner,
                 )
-                total = length + (banner.info.duration if banner else 0)
+                total = length + (banner.duration if banner else 0)
                 clip_id = database.add_clip(NewClip(
                     streamer=streamer, title=target.stem, file_path=str(target),
                     stream_date=day, duration=total, size_bytes=target.stat().st_size,

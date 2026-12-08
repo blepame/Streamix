@@ -6,12 +6,13 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLineEdit,
+    QCheckBox, QColorDialog, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from streamix.clips.banner import FILE_FILTER, Keying
 from streamix.clips.frames import frames, streamers
 from streamix.clips.presets import (
     BUILTIN_NAMES, Preset, PresetManager, bindings, pack_bindings, streamer_key,
@@ -32,6 +33,11 @@ BANNER_SLIDERS = (
     ("banner_volume", "Громкость, %"),
     ("banner_moment", "Момент появления, % клипа"),
 )
+KEY_SLIDERS = (
+    ("banner_key_similarity", "Сила удаления фона, %"),
+    ("banner_key_blend", "Мягкость края, %"),
+)
+STILL_SLIDER = ("banner_still_seconds", "Картинка видна, с")
 
 SAMPLE_TEXT = "Показан образец кадра. Выберите видео, чтобы увидеть настоящий."
 
@@ -109,6 +115,7 @@ class PresetsPage(Page):
         columns.addLayout(right)
         self.preview = Preview(settings)
         self.preview.source_changed.connect(self.controls.source.show_frame)
+        self.preview.banner_loaded.connect(self._banner_loaded)
         right.addWidget(self.preview)
         self.body.addStretch()
         self._load_banner()
@@ -344,6 +351,40 @@ class PresetsPage(Page):
             slider.valueChanged.connect(self._banner_edited)
             self.banner_sliders[name] = slider
             form.addRow(title, slider)
+        self.still_slider = QSlider(Qt.Orientation.Horizontal)
+        self.still_slider.setRange(*LIMITS[STILL_SLIDER[0]])
+        self.still_slider.valueChanged.connect(self._banner_edited)
+        self.still_label = label(STILL_SLIDER[1])
+        form.addRow(self.still_label, self.still_slider)
+
+        # Однотонный фон (green screen). У файла с прозрачностью ключ не нужен.
+        self.banner_key = QCheckBox("Убрать однотонный фон (green screen)")
+        self.banner_key.toggled.connect(self._key_toggled)
+        self.banner_key.toggled.connect(self._banner_edited)
+        layout.addWidget(self.banner_key)
+        key_row = QHBoxLayout()
+        self.key_color_button = QPushButton()
+        self.key_color_button.setToolTip("Цвет, который станет прозрачным")
+        self.key_color_button.clicked.connect(self._choose_key_color)
+        key_row.addWidget(self.key_color_button)
+        self.key_pick_button = QPushButton("Взять цвет из угла баннера")
+        self.key_pick_button.clicked.connect(self._pick_key_color)
+        key_row.addWidget(self.key_pick_button)
+        key_row.addStretch()
+        layout.addLayout(key_row)
+        key_form = QFormLayout()
+        layout.addLayout(key_form)
+        self.key_sliders = {}
+        for name, title in KEY_SLIDERS:
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(*LIMITS[name])
+            slider.valueChanged.connect(self._banner_edited)
+            self.key_sliders[name] = slider
+            key_form.addRow(title, slider)
+        self.banner_key_hint = label("", "muted")
+        self.banner_key_hint.setWordWrap(True)
+        layout.addWidget(self.banner_key_hint)
+        self._key_color = "#00ff00"
         layout.addWidget(label(
             "Отдельный клип можно изменить в «Списке клипов» кнопкой «Редактировать».", "muted"
         ))
@@ -363,12 +404,17 @@ class PresetsPage(Page):
         self.banner_enabled.setChecked(current.banner_enabled)
         for name, slider in self.banner_sliders.items():
             slider.setValue(getattr(current, name))
+        for name, slider in self.key_sliders.items():
+            slider.setValue(getattr(current, name))
+        self.still_slider.setValue(current.banner_still_seconds)
+        self.banner_key.setChecked(current.banner_key)
+        self._key_color = current.banner_key_color
         self._loading = False
         self._show_banner()
 
     def _choose_banner(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Баннер", "", "Видео MP4 (*.mp4);;Все файлы (*)"
+            self, "Баннер", "", FILE_FILTER
         )
         if path:
             self.set_banner_file(path)
@@ -395,8 +441,68 @@ class PresetsPage(Page):
         self.banner_name.setToolTip(self._banner_path)
         self.banner_remove.setEnabled(has_file)
         self.banner_enabled.setEnabled(has_file)
+        self._show_key()
         if hasattr(self, "preview"):
             self._apply_banner()
+
+    def _keying(self) -> Keying:
+        if not self.banner_key.isChecked():
+            return Keying()
+        return Keying(self._key_color, self.key_sliders["banner_key_similarity"].value() / 100,
+                      self.key_sliders["banner_key_blend"].value() / 100)
+
+    def _show_key(self) -> None:
+        """Состояние элементов ключа и подсказка по прочитанному файлу."""
+        self.key_color_button.setText(f"Цвет фона: {self._key_color}")
+        self.key_color_button.setStyleSheet(
+            f"QPushButton {{ border-left: 18px solid {self._key_color}; }}")
+        banner = getattr(getattr(self, "preview", None), "banner", None)
+        transparent = banner is not None and banner.info.alpha
+        on = self.banner_key.isChecked() and not transparent
+        self.banner_key.setEnabled(bool(self._banner_path) and not transparent)
+        for widget in (self.key_color_button, *self.key_sliders.values()):
+            widget.setEnabled(on)
+        corner = getattr(getattr(self, "preview", None), "banner_corner", "")
+        self.key_pick_button.setEnabled(on and bool(corner))
+        still = banner is not None and banner.still
+        self.still_slider.setVisible(still)
+        self.still_label.setVisible(still)
+        if banner is None:
+            text = ""
+        elif transparent:
+            text = "У файла уже прозрачный фон: удалять ничего не нужно."
+        elif not self.banner_key.isChecked() and corner and Keying(corner).despill():
+            text = (f"Похоже, фон баннера однотонный ({corner}). "
+                    "Включите «Убрать однотонный фон», чтобы он стал прозрачным.")
+        elif self.banner_key.isChecked():
+            text = ("Если остаются пятна фона, увеличьте силу удаления; "
+                    "если пропадают края картинки, уменьшите её.")
+        else:
+            text = ""
+        self.banner_key_hint.setText(text)
+        self.banner_key_hint.setVisible(bool(text))
+
+    def _banner_loaded(self, _banner) -> None:
+        self._show_key()
+
+    def _key_toggled(self, on: bool) -> None:
+        """При включении ключа цвет сразу берётся с фона баннера, если он однотонный."""
+        corner = self.preview.banner_corner
+        if on and not self._loading and corner and Keying(corner).despill():
+            self._key_color = corner
+
+    def _choose_key_color(self) -> None:
+        color = QColorDialog.getColor(QColor(self._key_color), self, "Цвет фона баннера")
+        if color.isValid():
+            self._set_key_color(color.name())
+
+    def _pick_key_color(self) -> None:
+        if self.preview.banner_corner:
+            self._set_key_color(self.preview.banner_corner)
+
+    def _set_key_color(self, color: str) -> None:
+        self._key_color = color.lower()
+        self._banner_edited()
 
     def _apply_banner(self) -> None:
         value = {name: slider.value() / 100 for name, slider in self.banner_sliders.items()}
@@ -406,6 +512,7 @@ class PresetsPage(Page):
             Placement(value["banner_width"], value["banner_height"],
                       value["banner_x"], value["banner_y"]),
             value["banner_moment"],
+            self._keying(), float(self.still_slider.value()),
         )
 
     def save_banner(self) -> None:
@@ -414,7 +521,11 @@ class PresetsPage(Page):
             self.settings.update(
                 banner_path=self._banner_path,
                 banner_enabled=self.banner_enabled.isChecked() and bool(self._banner_path),
+                banner_key=self.banner_key.isChecked(),
+                banner_key_color=self._key_color,
+                banner_still_seconds=self.still_slider.value(),
                 **{name: slider.value() for name, slider in self.banner_sliders.items()},
+                **{name: slider.value() for name, slider in self.key_sliders.items()},
             )
         except OSError as error:
             log.exception("Не удалось сохранить настройки баннера")
