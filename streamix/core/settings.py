@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
@@ -23,6 +24,9 @@ LIMITS = {
     "banner_y": (0, 100),
     "banner_volume": (0, 200),
     "banner_moment": (10, 90),
+    "banner_key_similarity": (1, 60),
+    "banner_key_blend": (0, 50),
+    "banner_still_seconds": (1, 30),
     "preview_volume": (0, 100),
 }
 
@@ -47,6 +51,11 @@ class Settings:
     banner_y: int = 50
     banner_volume: int = 100
     banner_moment: int = 50
+    banner_key: bool = False  # убирать однотонный фон баннера (green screen)
+    banner_key_color: str = "#00ff00"
+    banner_key_similarity: int = 15  # %, какие оттенки цвета ключа тоже прозрачны
+    banner_key_blend: int = 5        # %, мягкость края
+    banner_still_seconds: int = 3    # сколько секунд показывать баннер-картинку
     preview_volume: int = 60  # только предпросмотр, на клипы не влияет
     keep_sources: bool = True  # исходные фрагменты эфира для редактора клипов
     theme: str = "classic"
@@ -80,6 +89,9 @@ class Settings:
             values[field.name] = value
         if values["scoring_mode"] not in ("classic", "new", "chat"):
             values["scoring_mode"] = "classic"
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", values["banner_key_color"]):
+            values["banner_key_color"] = "#00ff00"
+        values["banner_key_color"] = values["banner_key_color"].lower()
         if values["encoder"] not in ENCODERS:
             values["encoder"] = "auto"
         values["clip_max_seconds"] = max(values["clip_max_seconds"], values["clip_min_seconds"])

@@ -470,7 +470,7 @@ class LiveSession:
             with self.render_slots:
                 export_clip(self.ffmpeg, self.ffprobe, info, offset, length, target,
                             preset, current.encoder, banner=banner)
-            total = length + (banner.info.duration if banner else 0)
+            total = length + (banner.duration if banner else 0)
             source = self._keep_source(joined, target.stem)
             metrics = {**self.history.metrics(start, end), "mode": current.scoring_mode}
             # Без сообщений чата смех оценить не по чему: оценка остаётся обычной.

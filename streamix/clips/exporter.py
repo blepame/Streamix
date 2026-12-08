@@ -58,7 +58,7 @@ def build_command(
                 + f";[framed][{title_number}:v]overlay=0:0{shown},format=yuv420p{output}")
 
     if banner:
-        command += ["-i", str(banner.info.path)]
+        command += [*banner.input_args(ffmpeg, fps), "-i", str(banner.info.path)]
     if title:
         command += ["-i", str(title)]
     if camera:  # неподвижная картинка: ограничена по длине, иначе кодирование не кончится

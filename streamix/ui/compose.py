@@ -26,6 +26,9 @@ class Placement:
 
 
 def image_from_rgb(data: bytes, width: int, height: int) -> QImage:
+    """Кадр RGB или, если байтов на пиксел четыре, RGBA с прозрачностью."""
+    if len(data) == width * height * 4:
+        return QImage(data, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
     return QImage(data, width, height, width * 3, QImage.Format.Format_RGB888).copy()
 
 

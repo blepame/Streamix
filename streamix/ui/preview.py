@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from streamix.clips import preview, smart
+from streamix.clips.banner import Banner, Keying
 from streamix.clips.presets import Preset
 from streamix.core.environment import find_tool
 from streamix.core.settings import SettingsManager
@@ -88,6 +89,21 @@ VIDEO_FILTER = "Видео (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.flv);;Все �
 SAMPLE_SECONDS = 10.0
 MAIN_WIDTH, BANNER_WIDTH = 960, 540  # половина от 1920×1080
 AUDIO_DEPTH = 4  # кусков звука в очереди; картинка задерживается на столько же кадров
+
+
+def corner_color(data: bytes, width: int, height: int) -> str:
+    """#rrggbb, если все четыре угла кадра RGBA одного непрозрачного цвета, иначе пусто."""
+    colors = []
+    for x, y in ((2, 2), (width - 3, 2), (2, height - 3), (width - 3, height - 3)):
+        index = (min(max(y, 0), height - 1) * width + min(max(x, 0), width - 1)) * 4
+        red, green, blue, alpha = data[index:index + 4]
+        if alpha < 250:
+            return ""
+        colors.append((red, green, blue))
+    if any(max(abs(a - b) for a, b in zip(color, colors[0])) > 24 for color in colors):
+        return ""
+    red, green, blue = (round(sum(part) / 4) for part in zip(*colors))
+    return f"#{red:02x}{green:02x}{blue:02x}"
 
 
 class RegionLabel(QLabel):
@@ -253,7 +269,7 @@ class Player(QObject):
         self._thread = None
 
     def start(self, ffmpeg: str, info: MediaInfo | None, begin: float,
-              banner: MediaInfo | None, moment: float) -> None:
+              banner: Banner | None, moment: float) -> None:
         self.stop()
         self.cancel = threading.Event()
         self._thread = threading.Thread(
@@ -309,9 +325,9 @@ class Player(QObject):
 
         def play_banner(still) -> None:
             if banner:
-                audio = track(banner, 0, banner.duration)
-                for advert in preview.frames(ffmpeg, banner, 0, banner.duration,
-                                             BANNER_WIDTH, cancel):
+                audio = track(banner.info, 0, banner.duration)
+                for advert in preview.frames(ffmpeg, banner.info, 0, banner.duration,
+                                             BANNER_WIDTH, cancel, banner):
                     show(still, advert, next(audio, silence), self.volume * self.banner_volume)
 
         try:
@@ -356,6 +372,7 @@ class Player(QObject):
 
 class Preview(QWidget):
     source_changed = Signal(object)  # новый стоп-кадр исходного видео (QImage)
+    banner_loaded = Signal(object)   # прочитан файл баннера (Banner)
 
     def __init__(self, settings: SettingsManager):
         super().__init__()
@@ -364,7 +381,11 @@ class Preview(QWidget):
         self.info: MediaInfo | None = None
         self.source: QImage | None = None
         self.banner_info: MediaInfo | None = None
+        self.banner: Banner | None = None  # файл с ключом по цвету, как в готовом клипе
         self.banner_image: QImage | None = None
+        self.keying = Keying()
+        self.still_seconds = 3.0
+        self.banner_corner = ""  # цвет фона баннера по углам кадра, если он однотонный
         self.placement = Placement(0.9, 0.4, 0.5, 0.5)
         self.moment = 0.5
         self.canvas: QImage | None = None
@@ -450,11 +471,16 @@ class Preview(QWidget):
             self.request_frame()
         self.redraw()
 
-    def set_banner(self, path: str, placement: Placement, moment: float) -> None:
+    def set_banner(self, path: str, placement: Placement, moment: float,
+                   keying: Keying = Keying(), still_seconds: float = 3.0) -> None:
         self.placement = placement
         moved = moment != self.moment
         self.moment = moment
-        if path != self._banner_path:
+        looks = (keying, still_seconds) != (self.keying, self.still_seconds)
+        self.keying, self.still_seconds = keying, still_seconds
+        if path != self._banner_path or (looks and path):
+            if path != self._banner_path:  # старый файл больше не показываем
+                self.banner_info = self.banner = self.banner_image = None
             self._banner_path = path
             self._load_banner(path)
             self._restart()
@@ -476,8 +502,8 @@ class Preview(QWidget):
         workers.start(task)
 
     def _load_banner(self, path: str) -> None:
-        self.banner_info = self.banner_image = None
         if not path:
+            self.banner_info = self.banner = self.banner_image = None
             return
         directory = self.settings.current.ffmpeg_dir
         ffmpeg, ffprobe = find_tool("ffmpeg", directory), find_tool("ffprobe", directory)
@@ -486,20 +512,34 @@ class Preview(QWidget):
             self.message.setText("FFmpeg не найден. Укажите его папку в настройках.")
             return
 
+        keying, still_seconds = self.keying, self.still_seconds
+
         def job():
             info = probe(ffprobe, Path(path))
-            return info, preview.grab_frame(ffmpeg, info, info.duration / 2, BANNER_WIDTH)
+            banner = Banner(info, keying=keying, still_seconds=still_seconds)
+            moment = info.duration / 2
+            plain = Banner(info, still_seconds=still_seconds)
+            raw = preview.grab_frame(ffmpeg, info, moment, BANNER_WIDTH, plain)
+            shown = (preview.grab_frame(ffmpeg, info, moment, BANNER_WIDTH, banner)
+                     if banner.keyed else raw)
+            return banner, shown, corner_color(*raw)
 
         def done(result):
-            if path != self._banner_path:  # пока читали, выбрали другой файл
+            if path != self._banner_path or (keying, still_seconds) != (
+                    self.keying, self.still_seconds):  # пока читали, настройки сменились
                 return
-            self.banner_info = result[0]
+            self.banner = result[0]
+            self.banner_info = self.banner.info
             self.banner_image = image_from_rgb(*result[1])
+            self.banner_corner = result[2]
+            extra = (", прозрачный фон" if self.banner_info.alpha
+                     else ", фон убирается" if self.banner.keyed else "")
             self.message.setText(
-                f"Баннер: {self.banner_info.path.name}, {self.banner_info.duration:.1f} с"
+                f"Баннер: {self.banner_info.path.name}, {self.banner.duration:.1f} с{extra}"
             )
             self._restart()
             self.redraw()
+            self.banner_loaded.emit(self.banner)
 
         def failed(text):
             if path == self._banner_path:
@@ -663,7 +703,7 @@ class Preview(QWidget):
             self._run_plan = (begin, max(round(seconds * preview.FPS), 1),
                               again, max(round(whole * preview.FPS), 1))
         self._shown = 0
-        self.player.start(ffmpeg, self.info, begin, self.banner_info, self.moment)
+        self.player.start(ffmpeg, self.info, begin, self.banner, self.moment)
         show_playing(self.play_button, True)
 
     def _restart(self) -> None:
