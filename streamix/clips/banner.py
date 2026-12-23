@@ -132,7 +132,8 @@ def banner_from_settings(settings: Settings, ffprobe: str) -> Banner:
     )
 
 
-def banner_graph(banner: Banner, duration: float, fps: float, has_audio: bool) -> tuple[str, float]:
+def banner_graph(banner: Banner, duration: float, fps: float, has_audio: bool,
+                 audio_source: str = "[0:a:0]") -> tuple[str, float]:
     """Продолжение графа: из [base] и входа 1 делает [v] и [a]. Возвращает граф и итоговую длину."""
     freeze = max(round(banner.duration * fps), 1) / fps
     cut = min(max(round(duration * banner.moment * fps), 1), max(round(duration * fps) - 1, 1)) / fps
@@ -152,7 +153,7 @@ def banner_graph(banner: Banner, duration: float, fps: float, has_audio: bool) -
     )
     form = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
     silence = "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp"
-    main = f"[0:a:0]{form},apad" if has_audio else silence
+    main = f"{audio_source}{form},apad" if has_audio else silence
     advert = (f"[1:a:0]{form},volume={banner.volume:.3f},apad"
               if banner.info.has_audio else silence)
     audio = (

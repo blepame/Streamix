@@ -105,6 +105,12 @@ class SettingsPage(Page):
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
         self.keep_sources.setToolTip("Примерно 20–40 МБ на клип в папке .sources")
         clips.addRow("Редактор клипов", self.keep_sources)
+        self.new_editor = QCheckBox("Новый редактор с таймлайном (пробный)")
+        self.new_editor.setToolTip(
+            "Кнопка «Редактировать» открывает окно с таймлайном: разрезы, удаление кусков, "
+            "обрезка молчания. Без галочки — прежний редактор."
+        )
+        clips.addRow("", self.new_editor)
         self.without_preset = QCheckBox("Показывать видео без пресета")
         self.without_preset.setToolTip(
             "Клипы в просмотре идут прямо из исходника (папка .sources), целиком и без кадрирования. "
@@ -261,7 +267,8 @@ class SettingsPage(Page):
             box.valueChanged.connect(self._changed)
         self.encoder_box.currentIndexChanged.connect(self._changed)
         self.scoring_box.currentIndexChanged.connect(self._changed)
-        for check in (self.keep_sources, self.without_preset, self.require_evidence, self.per_streamer,
+        for check in (self.keep_sources, self.new_editor, self.without_preset, self.require_evidence,
+                      self.per_streamer,
                       self.save_links, self.speech_text):
             check.toggled.connect(self._changed)
         for edit in (self.library_edit, self.ffmpeg_edit):
@@ -317,6 +324,7 @@ class SettingsPage(Page):
         self.library_edit.setText(current.library_root)
         self.ffmpeg_edit.setText(current.ffmpeg_dir)
         self.keep_sources.setChecked(current.keep_sources)
+        self.new_editor.setChecked(current.new_editor)
         self.without_preset.setChecked(current.show_without_preset)
         self.require_evidence.setChecked(current.require_evidence)
         self.per_streamer.setChecked(current.per_streamer)
@@ -351,6 +359,7 @@ class SettingsPage(Page):
                 encoder=self.encoder_box.currentData(),
                 scoring_mode=self.scoring_box.currentData(),
                 keep_sources=self.keep_sources.isChecked(),
+                new_editor=self.new_editor.isChecked(),
                 show_without_preset=self.without_preset.isChecked(),
                 require_evidence=self.require_evidence.isChecked(),
                 per_streamer=self.per_streamer.isChecked(),

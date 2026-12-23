@@ -34,6 +34,7 @@ from streamix.ui.editor import ClipEditor, unavailable_reason
 from streamix.detection.calibration import REASONS, brief, describe
 from streamix.ui.clip_grid import ID_ROLE, PATH_ROLE, ClipGrid
 from streamix.ui.pages.common import EmptyHint, Page, label
+from streamix.ui.studio import StudioEditor
 from streamix.ui.tiktok_panel import run_in_background
 from streamix.ui.viewer import ClipViewer
 
@@ -50,6 +51,8 @@ class LibraryPage(Page):
         self._task = None
         self._uploading = False  # файл передаётся в TikTok: закрытие это прервёт
         self._tracking = None    # фоновая проверка черновиков
+        self.editors: dict[int, StudioEditor] = {}  # открытые окна нового редактора
+        self.render_slots = None  # общая с эфирами очередь кодирования
         # Несколько клипов подряд объединяются в одно обновление.
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -156,7 +159,11 @@ class LibraryPage(Page):
 
     @property
     def busy(self) -> bool:
-        return self._task is not None
+        return self._task is not None or self.rendering
+
+    @property
+    def rendering(self) -> bool:
+        return any(editor.rendering for editor in self.editors.values())
 
     @property
     def uploading(self) -> bool:
@@ -509,8 +516,38 @@ class LibraryPage(Page):
         if reason:
             self.status.setText(reason)
             return
+        if self.settings.current.new_editor:
+            self.open_studio(chosen[0])
+            return
         ClipEditor(self.settings, self.database, self.presets, chosen[0], self).exec()
         self.refresh()
+
+    def open_studio(self, clip_id: int) -> None:
+        """Новый редактор — отдельное окно: программа и анализ эфира остаются доступны."""
+        editor = self.editors.get(clip_id)
+        if editor is None:
+            editor = StudioEditor(self.settings, self.database, self.presets, clip_id,
+                                  self.render_slots)
+            editor.saved.connect(self.schedule_refresh)
+            editor.closed.connect(self._retire_editor)
+            self.editors[clip_id] = editor
+        editor.present(self.window())
+
+    def _retire_editor(self, clip_id: int) -> None:
+        editor = self.editors.pop(clip_id, None)
+
+        def drop() -> None:  # ждём фоновые чтения: их сигналы идут в это окно
+            if editor.reading:
+                QTimer.singleShot(200, drop)
+            else:
+                editor.deleteLater()
+
+        if editor is not None:
+            drop()
+
+    def close_editors(self) -> None:
+        for editor in list(self.editors.values()):
+            editor.shutdown()
 
     def _start_file(self, path: Path) -> None:
         try:

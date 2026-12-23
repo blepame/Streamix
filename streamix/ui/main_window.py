@@ -47,6 +47,7 @@ class MainWindow(QMainWindow):
         self.presets_page = PresetsPage(settings, presets)
         self.presets_page.set_data_root(database.path.parent)
         self.library_page = LibraryPage(database, settings, presets)
+        self.library_page.render_slots = self.analysis.live.render_slots
         pages = (
             ("Доска", self.dashboard),
             ("Анализируй", self.analysis),
@@ -253,6 +254,16 @@ class MainWindow(QMainWindow):
             ) != buttons.Yes:
                 event.ignore()
                 return
+        if self.library_page.rendering and self.isVisible():
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(
+                self, APP_NAME,
+                "Редактор ещё сохраняет клип. Прервать сохранение и закрыть программу?",
+                defaultButton=buttons.No,
+            ) != buttons.Yes:
+                event.ignore()
+                return
+        self.library_page.close_editors()
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.updater.shutdown()
         self.speech.shutdown()

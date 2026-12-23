@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -190,16 +191,20 @@ class Screen(QWidget):
         self.image = image
         self.update()
 
+    def target(self) -> QRect:
+        """Где внутри виджета лежит кадр."""
+        if not self.aspect:
+            return self.rect()
+        width = min(self.width(), round(self.height() * self.aspect))
+        height = round(width / self.aspect)
+        return QRect((self.width() - width) // 2, (self.height() - height) // 2, width, height)
+
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.image is not None:
-            target = self.rect()
+            target = self.target()
             if self.aspect:  # вписываем с чёрными полями, а не растягиваем
-                width = min(target.width(), round(target.height() * self.aspect))
-                height = round(width / self.aspect)
-                target = QRect((target.width() - width) // 2, (target.height() - height) // 2,
-                               width, height)
                 painter.fillRect(self.rect(), Qt.GlobalColor.black)
             painter.drawImage(target, self.image)
 
@@ -265,6 +270,7 @@ class Player(QObject):
         self.sample_seconds = SAMPLE_SECONDS
         self.restart_from = None  # (начало, длительность) со второго круга, иначе как первый
         self.width = MAIN_WIDTH
+        self.pieces = None        # [(начало, длительность)] подряд один раз, вместо одного отрезка
         self.cancel = None
         self._thread = None
 
@@ -330,7 +336,54 @@ class Player(QObject):
                                              BANNER_WIDTH, cancel, banner):
                     show(still, advert, next(audio, silence), self.volume * self.banner_volume)
 
+        def open_piece(piece):
+            """Запущенные чтения картинки и звука куска: первые порции уже получены."""
+            begin, length = piece
+            video = preview.frames(ffmpeg, info, begin, length, self.width, cancel)
+            sounds.append(video)
+            audio = track(info, begin, length)
+            frame, chunk = next(video, None), next(audio, None)
+            return (chain([frame] if frame else [], video),
+                    chain([chunk] if chunk else [], audio))
+
+        def play_pieces(pieces) -> None:
+            total = sum(length for _begin, length in pieces)
+            cut = max(round(total * moment * preview.FPS), 1)
+            shown, opened = 0, open_piece(pieces[0])
+            for number in range(len(pieces)):
+                video, audio = opened
+                ahead: list = []
+                worker = None
+                if number + 1 < len(pieces):  # следующий кусок запускается заранее: без паузы
+                    def prepare(piece=pieces[number + 1], result=ahead):
+                        try:
+                            result.append(open_piece(piece))
+                        except Exception as error:  # поднимется в основном потоке
+                            result.append(error)
+
+                    worker = threading.Thread(target=prepare, daemon=True)
+                    worker.start()
+                try:
+                    for main in video:
+                        show(main, None, next(audio, silence), self.volume)
+                        shown += 1
+                        if shown == cut:
+                            play_banner(main)
+                finally:
+                    if worker:
+                        worker.join()
+                if worker:
+                    opened = ahead[0]
+                    if isinstance(opened, BaseException):
+                        raise opened
+            while waiting and not cancel.wait(1 / preview.FPS):
+                self.frame.emit(cancel, *waiting.popleft())
+            self.finished.emit(cancel)
+
         try:
+            if self.pieces:
+                play_pieces(list(self.pieces))
+                return
             while not cancel.is_set():
                 if info is None:  # видео не выбрано: показываем только баннер
                     if not banner:
@@ -430,8 +483,9 @@ class Preview(QWidget):
         layout.addLayout(row)
         self.screen = Screen()
         layout.addWidget(self.screen)
-        sound = QHBoxLayout()
-        sound.addWidget(label("Громкость предпросмотра"))
+        sound = self.sound_row = QHBoxLayout()
+        self.volume_label = label("Громкость предпросмотра")
+        sound.addWidget(self.volume_label)
         self.volume = SeekSlider(Qt.Orientation.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(settings.current.preview_volume)

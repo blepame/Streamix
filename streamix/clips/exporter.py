@@ -8,10 +8,11 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from streamix.clips import smart
+from streamix.clips import smart, timeline
 from streamix.clips.banner import Banner, banner_graph
 from streamix.clips.composer import filter_graph
 from streamix.clips.presets import Preset
+from streamix.clips.timeline import Segments
 from streamix.clips.title import save_title
 from streamix.core.environment import NO_WINDOW, nvenc_works
 from streamix.media.ts import av_shift, is_ts, repack
@@ -28,17 +29,48 @@ VIDEO_ARGS = {
 THUMBNAIL_DIR = ".thumbnails"
 
 
+def cut_graph(segments: Segments, fps: float, has_audio: bool) -> tuple[str, float]:
+    """Граф, склеивающий куски в [cutv] и [cuta], и длина результата. Время — от первого куска."""
+    first = segments[0][0]
+    # Границы по сетке кадров: картинка и звук режутся в одних и тех же местах.
+    parts = [(round((a - first) * fps) / fps, round((b - first) * fps) / fps) for a, b in segments]
+    half = 0.5 / fps
+    keep = "+".join(f"gte(t,{a - half:.4f})*lt(t,{b - half:.4f})" for a, b in parts)
+    graph = (f"[0:v:0]fps={fps:.4f}:start_time=0,select='{keep}',"
+             f"setpts=N/({fps:.4f}*TB)[cutv];")
+    if has_audio:
+        count = len(parts)
+        graph += (f"[0:a:0]aresample=48000:first_pts=0,asplit={count}"
+                  + "".join(f"[s{i}]" for i in range(count)) + ";")
+        for i, (a, b) in enumerate(parts):  # короткие затухания убирают щелчки на склейках
+            graph += (f"[s{i}]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS,"
+                      f"afade=t=in:d=0.01,afade=t=out:st={max(b - a - 0.01, 0):.4f}:d=0.01[p{i}];")
+        graph += "".join(f"[p{i}]" for i in range(count)) + f"concat=n={count}:v=0:a=1[cuta];"
+    return graph, sum(b - a for a, b in parts)
+
+
 def build_command(
     ffmpeg: str, info: MediaInfo, start: float, duration: float,
     output: Path, preset: Preset, encoder: str, banner: Banner | None = None,
     title: Path | None = None, camera: Path | None = None, plain: bool = False,
+    segments: Segments | None = None,
 ) -> tuple[list[str], float]:
-    """Команда и длительность результата."""
+    """Команда и длительность результата.
+
+    segments — куски исходника из редактора; start и duration тогда берутся из них.
+    """
     fps = min(info.fps, 60.0) if info.fps >= 1 else 30.0
+    cut, video_source, audio_source = "", "[0:v:0]", "[0:a:0]"
+    reading = duration + 1
+    if segments:
+        start = segments[0][0]
+        reading = segments[-1][1] - start + 1
+        cut, duration = cut_graph(segments, fps, info.has_audio)
+        video_source, audio_source = "[cutv]", "[cuta]"
     # -ss перед -i: быстрый переход, при перекодировании точность сохраняется.
     command = [ffmpeg, "-y", "-ss", f"{start:.3f}"]
-    if banner:  # с запасом, чтобы не декодировать файл до конца; точно обрезает граф
-        command += ["-t", f"{duration + 1:.3f}"]
+    if banner or segments:  # с запасом, чтобы не декодировать файл до конца; точно обрезает граф
+        command += ["-t", f"{reading:.3f}"]
     command += ["-i", str(info.path)]
     total = duration
 
@@ -50,11 +82,11 @@ def build_command(
     def framed(output: str) -> str:
         """Кадр 9:16, поверх него заголовок (под баннером)."""
         if plain:  # исходный кадр как есть, только пикселы, понятные TikTok
-            return f"[0:v:0]setsar=1,format=yuv420p{output}"
+            return f"{video_source}setsar=1,format=yuv420p{output}"
         if not title:
-            return filter_graph(preset, output=output, camera_image=camera_label)
+            return filter_graph(preset, video_source, output, camera_label)
         shown = f":enable='lte(t,{preset.title_seconds:g})'" if preset.title_seconds else ""
-        return (filter_graph(preset, output="[framed]", camera_image=camera_label)
+        return (filter_graph(preset, video_source, "[framed]", camera_label)
                 + f";[framed][{title_number}:v]overlay=0:0{shown},format=yuv420p{output}")
 
     if banner:
@@ -65,13 +97,14 @@ def build_command(
         command += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{duration + 1:.3f}",
                     "-i", str(camera)]
     if banner:
-        extension, total = banner_graph(banner, duration, fps, info.has_audio)
-        graph = framed("[base]") + ";" + extension
+        extension, total = banner_graph(banner, duration, fps, info.has_audio, audio_source)
+        graph = cut + framed("[base]") + ";" + extension
         command += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
     else:
-        command += ["-t", f"{duration:.3f}", "-filter_complex", framed("[v]"), "-map", "[v]"]
+        command += ["-t", f"{duration:.3f}", "-filter_complex", cut + framed("[v]"), "-map", "[v]"]
+        total = duration
         if info.has_audio:
-            command += ["-map", "0:a:0"]
+            command += ["-map", "[cuta]" if segments else "0:a:0"]
         if info.fps > 60:
             command += ["-r", "60"]
     if banner or info.has_audio:
@@ -114,6 +147,7 @@ def export_clip(
     cancel: threading.Event | None = None,
     on_progress: Callable[[float], None] | None = None,
     banner: Banner | None = None, plain: bool = False,
+    segments: Segments | None = None, low_priority: bool = False,
 ) -> str:
     """Создаёт клип и возвращает использованный кодировщик: nvenc или software.
 
@@ -121,9 +155,17 @@ def export_clip(
     поэтому недописанных MP4 в папке не остаётся.
     """
     cancel = cancel or threading.Event()
+    if segments and len(segments) == 1:  # один кусок — это обычная вырезка
+        (start, end), segments = segments[0], None
+        duration = end - start
+    if segments:
+        start, duration = segments[0][0], timeline.length(segments)
     if start < 0 or start >= info.duration:
         raise MediaError("Начало клипа находится за пределами видео.")
     duration = min(duration, info.duration - start)
+    if segments:
+        segments = timeline.clean(segments, 0.0, info.duration)
+        duration = timeline.length(segments)
     if duration < 0.5:
         raise MediaError("Фрагмент слишком короткий.")
     if output.exists():
@@ -161,10 +203,10 @@ def export_clip(
         for encoder in encoders:
             command, total = build_command(
                 ffmpeg, info, start, duration, partial, preset, encoder, banner,
-                title if has_title else None, camera, plain,
+                title if has_title else None, camera, plain, segments,
             )
             try:
-                run_ffmpeg(command, total, cancel, on_progress)
+                run_ffmpeg(command, total, cancel, on_progress, low_priority)
                 break
             except MediaError:
                 if encoder == encoders[-1]:

@@ -210,6 +210,11 @@ class LivePanel(QFrame):
         layout.addLayout(cut_row)
 
     @property
+    def render_slots(self) -> threading.BoundedSemaphore:
+        """Очередь кодирования: эфиры и редактор не кодируют всё разом."""
+        return self._slots
+
+    @property
     def active(self) -> bool:
         return any(run.active for run in self.runs)
 

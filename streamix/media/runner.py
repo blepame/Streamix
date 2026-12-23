@@ -21,17 +21,21 @@ def run_ffmpeg(
     duration: float,
     cancel: threading.Event,
     on_progress: Callable[[float], None] | None = None,
+    low_priority: bool = False,
 ) -> None:
     """Выполняет команду; on_progress получает долю готовности 0..1."""
     if cancel.is_set():
         raise Cancelled()
+    flags = NO_WINDOW
+    if low_priority:  # анализ эфира и игра важнее
+        flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
     full = [command[0], "-hide_banner", "-nostdin", "-loglevel", "error",
             "-progress", "pipe:1", "-nostats", *command[1:]]
     # stderr в файл: непрочитанный канал мог бы заблокировать FFmpeg.
     with tempfile.TemporaryFile() as errors:
         try:
             process = subprocess.Popen(
-                full, stdout=subprocess.PIPE, stderr=errors, creationflags=NO_WINDOW
+                full, stdout=subprocess.PIPE, stderr=errors, creationflags=flags
             )
         except OSError as error:
             raise MediaError(f"Не удалось запустить FFmpeg: {error}") from error
