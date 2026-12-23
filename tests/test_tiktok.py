@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -108,7 +109,7 @@ class TikTokTest(unittest.TestCase):
         self.assertEqual(seen[1].get_method(), "PUT")
         self.assertEqual(seen[1].get_header("Content-range"), "bytes 0-9/10")
         self.assertEqual(seen[1].data.read(), b"0123456789")
-        self.assertEqual(done, [100, 100])
+        self.assertEqual(done, [100, 99])
 
     def test_api_error_is_explained(self):
         self.keys(access_token="a1", refresh_token="r1", expires_at=4e10)
@@ -215,6 +216,44 @@ class TikTokTest(unittest.TestCase):
         self.assertTrue(panel.connect_button.isEnabled())
         self.assertEqual(panel.connect_button.text(), "Подключить ещё аккаунт")
         self.assertTrue(panel.disconnect_button.isEnabled())
+
+    def slow_upload(self):
+        """Отправка, при которой TikTok за отведённую минуту черновик не доставил."""
+        self.keys(access_token="a1", refresh_token="r1", expires_at=4e10)
+        video = self.folder / "clip.mp4"
+        video.write_bytes(b"0123456789")
+        processing = {"data": {"status": "PROCESSING_UPLOAD"}, "error": OK}
+        opener = answers(
+            {"data": {"publish_id": "p", "upload_url": "https://upload.example/x"}, "error": OK},
+            {}, OSError("обрыв связи"), *[processing] * 19)
+        return tiktok.upload_draft(self.folder, video, opener, lambda _: None)
+
+    def test_slow_draft_is_followed_until_it_arrives(self):
+        # обрыв связи после передачи файла не выдаётся за неудачную отправку
+        self.assertIn("проверит сама", self.slow_upload())
+        self.assertEqual(tiktok.sent_today(self.folder, "legacy"), 1)
+        self.assertEqual(len(tiktok.waiting(self.folder)), 1)
+        processing = {"data": {"status": "PROCESSING_UPLOAD"}, "error": OK}
+        self.assertEqual(tiktok.check_waiting(self.folder, answers(processing)), [])
+        done = {"data": {"status": "SEND_TO_USER_INBOX"}, "error": OK}
+        settled = tiktok.check_waiting(self.folder, answers(done))
+        self.assertEqual([(r["name"], r["status"]) for r in settled],
+                         [("clip", "SEND_TO_USER_INBOX")])
+        self.assertEqual(tiktok.waiting(self.folder), [])
+        self.assertEqual(tiktok.sent_today(self.folder, "legacy"), 1)
+
+    def test_rejected_and_old_drafts_leave_the_count(self):
+        self.slow_upload()
+        failed = {"data": {"status": "FAILED", "fail_reason": "internal"}, "error": OK}
+        self.assertEqual(tiktok.check_waiting(self.folder, answers(failed))[0]["reason"],
+                         "internal")
+        self.assertEqual(tiktok.sent_today(self.folder, "legacy"), 0)
+        tiktok._record(self.folder, "old", account="legacy", status="PROCESSING_UPLOAD",
+                       sent=time.time() - tiktok.DAY - 1)
+        self.assertEqual(tiktok.sent_today(self.folder, "legacy"), 0)
+        self.assertEqual(len(tiktok.waiting(self.folder)), 1)  # ждать ещё можно
+        tiktok.disconnect(self.folder, answers({}))
+        self.assertEqual(tiktok.check_waiting(self.folder, answers()), [])
 
 
 if __name__ == "__main__":

@@ -71,7 +71,9 @@ class MainWindow(QMainWindow):
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidget(page)
             self.stack.addWidget(scroll)
-        self.updater = Updater(self, lambda: self.analysis.busy or self.library_page.busy)
+        self.updater = Updater(self, lambda: (
+            self.analysis.busy or self.library_page.busy or self.library_page.uploading
+        ))
         self.version_box = VersionBox(self.updater.can_install)
         if not settings.current.check_updates:
             self.version_box.show_state("off")
@@ -238,6 +240,15 @@ class MainWindow(QMainWindow):
             buttons = QMessageBox.StandardButton
             if QMessageBox.question(
                 self, APP_NAME, "Идёт анализ. Остановить его и закрыть программу?",
+                defaultButton=buttons.No,
+            ) != buttons.Yes:
+                event.ignore()
+                return
+        if self.library_page.uploading and self.isVisible():
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(
+                self, APP_NAME,
+                "Идёт отправка в TikTok. Если закрыть программу, она прервётся. Закрыть?",
                 defaultButton=buttons.No,
             ) != buttons.Yes:
                 event.ignore()

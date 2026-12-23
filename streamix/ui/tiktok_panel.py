@@ -29,7 +29,7 @@ class TikTokPanel:
         self._task = None
         self._cancel = threading.Event()
         self.frame, layout = card()
-        layout.addWidget(label("TikTok (проверка)", "heading"))
+        layout.addWidget(label("TikTok", "heading"))
         layout.addWidget(label(
             "Отправляет выбранный клип в черновики TikTok, публикуете вы сами. Нужны ключи "
             "вашего приложения с developers.tiktok.com, а в режиме Sandbox ваш аккаунт должен "

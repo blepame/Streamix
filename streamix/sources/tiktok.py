@@ -33,6 +33,15 @@ FILE = "tiktok.dat"
 LOGIN_SECONDS = 300
 SINGLE_LIMIT = 64 * 1024 ** 2  # до этого размера файл уходит одним куском
 CHUNK = 32 * 1024 ** 2
+HISTORY = "tiktok_history.json"  # что и когда отправляли; секретов в нём нет
+DAY = 24 * 3600
+TRACK_SECONDS = 3 * DAY  # дольше черновик не ждём
+KEEP_SECONDS = 7 * DAY
+DAILY_LIMIT = 5          # лимит TikTok на неразобранные черновики одного аккаунта за сутки
+DELIVERED = ("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE")
+FINAL = (*DELIVERED, "FAILED")
+# Файлы входа и истории меняют и отправка, и фоновая проверка.
+_lock = threading.RLock()
 
 ERRORS = {
     "spam_risk_too_many_pending_share":
@@ -111,10 +120,82 @@ def pick(data: dict, account_id: str = "") -> dict:
 
 def remember(folder: Path, account_id: str) -> None:
     """Запоминает, в какой аккаунт отправляли в последний раз."""
-    data = load(folder)
-    if data.get("last") != account_id and any(a.get("id") == account_id for a in accounts(data)):
-        data["last"] = account_id
-        save(folder, data)
+    with _lock:
+        data = load(folder)
+        if data.get("last") != account_id and any(a.get("id") == account_id for a in accounts(data)):
+            data["last"] = account_id
+            save(folder, data)
+
+
+# --- история отправок
+
+def history(folder: Path) -> list[dict]:
+    try:
+        rows = json.loads((folder / HISTORY).read_text(encoding="utf-8"))
+        return [r for r in rows if isinstance(r, dict) and r.get("publish_id")
+                and isinstance(r.get("sent"), (int, float))]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _record(folder: Path, publish_id: str, **values) -> None:
+    """Добавляет или дополняет запись. Сбой записи отправке не мешает."""
+    with _lock:
+        now = time.time()
+        rows = [r for r in history(folder) if now - r["sent"] < KEEP_SECONDS]
+        row = next((r for r in rows if r["publish_id"] == publish_id), None)
+        if row is None:
+            row = {"publish_id": publish_id, "sent": now}
+            rows.append(row)
+        row.update(values)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            temporary = folder / (HISTORY + ".tmp")
+            temporary.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(folder / HISTORY)
+        except OSError as error:
+            log.warning("История TikTok не записана: %s", error)
+
+
+def sent_today(folder: Path, account_id: str) -> int:
+    """Отправки из программы за последние 24 часа; отклонённые TikTok не считаются."""
+    now = time.time()
+    return sum(r.get("account") == account_id and now - r["sent"] < DAY
+               and r.get("status") != "FAILED" for r in history(folder))
+
+
+def waiting(folder: Path) -> list[dict]:
+    """Переданные клипы, про черновик которых TikTok ещё не ответил."""
+    now = time.time()
+    return [r for r in history(folder)
+            if r.get("status") not in FINAL and now - r["sent"] < TRACK_SECONDS]
+
+
+def check_waiting(folder: Path, opener: Callable | None = None) -> list[dict]:
+    """Спрашивает TikTok про ожидающие черновики и возвращает те, чья судьба решилась."""
+    opener = opener or _open
+    connected_ids = {a["id"] for a in accounts(load(folder))}
+    settled = []
+    for row in waiting(folder):
+        if row.get("account") not in connected_ids:
+            continue  # без своего аккаунта спрашивать нечем
+        try:
+            status = _json_call(f"{API}/post/publish/status/fetch/",
+                                access_token(folder, opener, row["account"]),
+                                {"publish_id": row["publish_id"]}, opener)
+        except TikTokError as error:
+            log.warning("TikTok %s: статус не получен: %s", row["publish_id"], error)
+            continue
+        value = status.get("status")
+        if not value or value == row.get("status"):
+            continue
+        row = {**row, "status": value, "reason": status.get("fail_reason") or ""}
+        _record(folder, row["publish_id"], status=value, reason=row["reason"])
+        log.info("TikTok %s: %s через %.0f с после передачи", row["publish_id"], value,
+                 time.time() - row["sent"])
+        if value in FINAL:
+            settled.append(row)
+    return settled
 
 
 # --- запросы
@@ -174,6 +255,11 @@ def _json_call(url: str, token: str, body: dict, opener: Callable) -> dict:
 
 
 def access_token(folder: Path, opener: Callable = _open, account_id: str = "") -> str:
+    with _lock:  # refresh_token одноразовый: двум потокам обновлять его нельзя
+        return _access_token(folder, opener, account_id)
+
+
+def _access_token(folder: Path, opener: Callable, account_id: str) -> str:
     data = load(folder)
     account = pick(data, account_id)
     if account.get("expires_at", 0) - time.time() < 120:
@@ -256,16 +342,23 @@ def connect(folder: Path, cancel: threading.Event, opener: Callable = _open,
     except (TikTokError, KeyError, TypeError, AttributeError) as error:
         log.warning("Имя аккаунта TikTok не получено: %s", error)
     account = {"id": open_id or "acc-" + secrets.token_hex(4), "name": name, **token}
-    # тот же аккаунт при повторном входе обновляется, а не дублируется
-    data["accounts"] = [a for a in data.get("accounts") or [] if a.get("id") != account["id"]]
-    data["accounts"].append(account)
-    data["last"] = account["id"]
-    save(folder, data)
+    with _lock:
+        data = load(folder)  # пока ждали вход, токены других аккаунтов могли обновиться
+        # тот же аккаунт при повторном входе обновляется, а не дублируется
+        data["accounts"] = [a for a in data.get("accounts") or [] if a.get("id") != account["id"]]
+        data["accounts"].append(account)
+        data["last"] = account["id"]
+        save(folder, data)
     return name
 
 
 def disconnect(folder: Path, opener: Callable = _open, account_id: str = "") -> None:
     """Отзывает доступ и забывает токены аккаунта (без id — всех); ключи приложения остаются."""
+    with _lock:
+        _disconnect(folder, opener, account_id)
+
+
+def _disconnect(folder: Path, opener: Callable, account_id: str) -> None:
     data = load(folder)
     leaving = [a for a in accounts(data) if not account_id or a["id"] == account_id]
     for account in leaving:
@@ -320,6 +413,7 @@ def upload_draft(folder: Path, video: Path, opener: Callable = _open,
     if not size:
         raise TikTokError("Файл клипа пуст.")
     token = access_token(folder, opener, account_id)
+    account = pick(load(folder), account_id)["id"]
     parts = chunks(size)
     started = _json_call(f"{API}/post/publish/inbox/video/init/", token, {"source_info": {
         "source": "FILE_UPLOAD", "video_size": size,
@@ -327,12 +421,16 @@ def upload_draft(folder: Path, video: Path, opener: Callable = _open,
     }}, opener)
     if not started.get("upload_url") or not started.get("publish_id"):
         raise TikTokError("TikTok не принял клип.")
+    # Время по этапам: по нему видно, задерживается отправка у нас или черновик у TikTok.
+    begun, publish_id = time.monotonic(), started["publish_id"]
+    log.info("TikTok %s: отправка %.1f МБ", publish_id, size / 1024 ** 2)
     with video.open("rb") as source:
         for first, last in parts:
             request = urllib.request.Request(
                 started["upload_url"], method="PUT",
                 data=_Counted(source.read(last - first + 1),
-                              lambda sent, first=first: on_progress((first + sent) * 100 // size)),
+                              # 100 — только когда TikTok принял всё
+                              lambda sent, first=first: on_progress(min((first + sent) * 100 // size, 99))),
                 headers={"Content-Type": "video/mp4", "Content-Length": str(last - first + 1),
                          "Content-Range": f"bytes {first}-{last}/{size}"},
             )
@@ -344,12 +442,27 @@ def upload_draft(folder: Path, video: Path, opener: Callable = _open,
             except OSError:
                 raise TikTokError("Связь прервалась во время загрузки.") from None
     on_progress(100)
+    log.info("TikTok %s: файл передан за %.0f с", publish_id, time.monotonic() - begun)
+    _record(folder, publish_id, account=account, name=video.stem, status="PROCESSING_UPLOAD")
+    uploaded, seen = time.monotonic(), None
     for _ in range(20):  # около минуты: TikTok разбирает видео после загрузки
         pause(3)
-        status = _json_call(f"{API}/post/publish/status/fetch/", token,
-                            {"publish_id": started["publish_id"]}, opener)
+        try:
+            status = _json_call(f"{API}/post/publish/status/fetch/", token,
+                                {"publish_id": publish_id}, opener)
+        except TikTokError as error:  # файл уже у TikTok: это не повод отправлять его снова
+            log.warning("TikTok %s: статус не получен: %s", publish_id, error)
+            continue
+        if status.get("status") != seen:
+            seen = status.get("status")
+            log.info("TikTok %s: %s через %.0f с после передачи", publish_id, seen,
+                     time.monotonic() - uploaded)
+            if seen:
+                _record(folder, publish_id, status=seen)
         if status.get("status") in ("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"):
             return "Клип в TikTok: откройте уведомление во «Входящих» и опубликуйте."
         if status.get("status") == "FAILED":
             raise TikTokError(f"TikTok отклонил видео: {status.get('fail_reason') or 'без причины'}")
-    return "Клип загружен, TikTok ещё обрабатывает его. Загляните во «Входящие» позже."
+    log.info("TikTok %s: за минуту черновик не доставлен, статус %s", publish_id, seen)
+    return ("Клип загружен, TikTok ещё обрабатывает его. Программа проверит сама и напишет здесь, "
+            "когда черновик придёт.")

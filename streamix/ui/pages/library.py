@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import time
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -47,6 +48,8 @@ class LibraryPage(Page):
         self.presets = presets
         self.settings = settings
         self._task = None
+        self._uploading = False  # файл передаётся в TikTok: закрытие это прервёт
+        self._tracking = None    # фоновая проверка черновиков
         # Несколько клипов подряд объединяются в одно обновление.
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -117,6 +120,13 @@ class LibraryPage(Page):
         self.tiktok_button.setToolTip("Отправить выбранный клип в черновики TikTok")
         self.tiktok_button.clicked.connect(self.send_to_tiktok)
         extra.addWidget(self.tiktok_button)
+        self.tiktok_info = label("", "muted")
+        self.tiktok_info.setToolTip(
+            "Отправки из Streamix за последние 24 часа. TikTok принимает не больше "
+            f"{tiktok.DAILY_LIMIT} неразобранных черновиков в сутки на аккаунт и остаток "
+            "не сообщает."
+        )
+        extra.addWidget(self.tiktok_info, 1)
         extra.addStretch()
         report_button = QPushButton("Отчёт для разработчика…")
         report_button.setToolTip(
@@ -137,10 +147,20 @@ class LibraryPage(Page):
         self._clips: list = []
         self._hidden = 0  # скрыто фильтром порога
         self._described = ("", "")  # по каким ответам и какой получился текст про обучение
+        # Черновик может идти часами, в том числе после перезапуска программы.
+        self._track_timer = QTimer(self)
+        self._track_timer.setInterval(60_000)
+        self._track_timer.timeout.connect(self._check_tiktok)
+        self._track_timer.start()
+        QTimer.singleShot(3000, self._check_tiktok)
 
     @property
     def busy(self) -> bool:
         return self._task is not None
+
+    @property
+    def uploading(self) -> bool:
+        return self._uploading
 
     def _summary(self) -> None:
         answers = self.database.answers()
@@ -185,9 +205,11 @@ class LibraryPage(Page):
             self._refresh_timer.start()
 
     def _refresh_when_free(self) -> None:
-        # Открытое окно (причины «Нет», редактор, просмотр) принадлежит строке таблицы
-        # или ссылается на неё: перестраивать список под ним нельзя.
-        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
+        # Окно причин «Нет» и редактор ссылаются на карточку: перестраивать список под ними
+        # нельзя. Просмотру список не нужен, и обновлять лучше под ним: иначе после закрытия
+        # карточки сдвигаются прямо под мышью.
+        modal = QApplication.activeModalWidget()
+        if (modal and not isinstance(modal, ClipViewer)) or QApplication.activePopupWidget():
             self._refresh_timer.start()
         else:
             self.refresh()
@@ -202,6 +224,7 @@ class LibraryPage(Page):
         self._clips = self.database.existing_clips()
         self._fill_tree()
         self._fill()
+        self._show_tiktok_count()
 
     def _folder(self) -> tuple[str, str]:
         item = self.tree.currentItem()
@@ -314,6 +337,7 @@ class LibraryPage(Page):
             defaultButton=QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
+        self._uploading = True
         self.tiktok_button.setEnabled(False)
         self.status.setText("Отправляю в TikTok…")
         self.progress.setRange(0, 100)
@@ -372,6 +396,7 @@ class LibraryPage(Page):
         if video is None and (not ffmpeg or not ffprobe):
             self.status.setText("FFmpeg не найден.")
             return
+        self._uploading = True
         self.tiktok_button.setEnabled(False)
         self.status.setText("Готовлю видео без пресета…" if video is None else "Отправляю в TikTok…")
         self.progress.setRange(0, 0 if video is None else 100)
@@ -392,10 +417,50 @@ class LibraryPage(Page):
 
         self._upload = run_in_background(job, self._tiktok_finished, self._tiktok_finished)
 
+    def _show_tiktok_count(self) -> None:
+        folder = self.database.path.parent
+        listed = tiktok.names(tiktok.load(folder))
+        counts = [(name, tiktok.sent_today(folder, account)) for account, name in listed.items()]
+        if len(counts) == 1:
+            text = f"За сутки отправлено: {counts[0][1]} из {tiktok.DAILY_LIMIT}"
+        else:
+            text = " · ".join(f"{name} {count}/{tiktok.DAILY_LIMIT}" for name, count in counts)
+        pending = sum(r.get("account") in listed for r in tiktok.waiting(folder))
+        if pending:
+            text += f" · ждут доставки: {pending}"
+        self.tiktok_info.setText(text)
+
+    def _check_tiktok(self) -> None:
+        self._show_tiktok_count()  # заодно: отправки старше суток перестают считаться
+        folder = self.database.path.parent
+        if self._tracking or not self.tiktok_button.isEnabled() or not tiktok.waiting(folder):
+            return
+        self._tracking = run_in_background(
+            tiktok.check_waiting, self._tracked, self._track_failed, folder)
+
+    def _tracked(self, rows: list) -> None:
+        self._tracking = None
+        self._show_tiktok_count()
+        messages = []
+        for row in rows:
+            name = row.get("name") or "клип"
+            if row["status"] == "FAILED":
+                messages.append(f"TikTok отклонил «{name}»: {row['reason'] or 'без причины'}.")
+            else:
+                minutes = int((time.time() - row["sent"]) // 60)
+                ago = f"{minutes // 60} ч {minutes % 60} мин" if minutes >= 60 else f"{minutes} мин"
+                messages.append(f"Черновик «{name}» в TikTok (отправлен {ago} назад).")
+        if messages:
+            self.status.setText(" ".join(messages))
+
+    def _track_failed(self, _message: str) -> None:
+        self._tracking = None  # причина уже в журнале, попробуем через минуту
+
     def _show_progress(self, percent: int) -> None:
         if self.tiktok_button.isEnabled():  # запоздавший сигнал после конца отправки
             return
         if percent >= 100:  # файл передан; сколько TikTok будет его разбирать, неизвестно
+            self._uploading = False  # дальше закрытие ничего не теряет: проверим после запуска
             self.progress.setRange(0, 0)
             self.status.setText("TikTok обрабатывает видео…")
         else:
@@ -404,9 +469,11 @@ class LibraryPage(Page):
             self.status.setText("Отправляю в TikTok…")
 
     def _tiktok_finished(self, message: str) -> None:
+        self._uploading = False
         self.tiktok_button.setEnabled(True)
         self.progress.hide()
         self.status.setText(message)
+        self._show_tiktok_count()
 
     def save_report(self) -> None:
         desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
