@@ -19,6 +19,7 @@ from streamix.ui.pages.presets import PresetsPage
 from streamix.ui.pages.dashboard import DashboardPage
 from streamix.ui.pages.library import LibraryPage
 from streamix.ui.pages.settings import SettingsPage
+from streamix.ui.phone_link import PhoneCard, PhoneService
 from streamix.ui.ai_review import AiService
 from streamix.ui.speech import SpeechService
 from streamix.ui.updater import Updater
@@ -48,6 +49,11 @@ class MainWindow(QMainWindow):
         self.presets_page.set_data_root(database.path.parent)
         self.library_page = LibraryPage(database, settings, presets)
         self.library_page.render_slots = self.analysis.live.render_slots
+        self.phone = PhoneService(database, self.library_page)
+        self.phone_card = PhoneCard(self.phone)
+        body = self.settings_page.body
+        body.insertWidget(body.count() - 1, self.phone_card.frame)  # перед пустым местом внизу
+        self.phone.update()  # телефоны уже подключали: сразу принимаем их снова
         pages = (
             ("Доска", self.dashboard),
             ("Анализируй", self.analysis),
@@ -263,6 +269,7 @@ class MainWindow(QMainWindow):
             ) != buttons.Yes:
                 event.ignore()
                 return
+        self.phone.stop()
         self.library_page.close_editors()
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.updater.shutdown()
