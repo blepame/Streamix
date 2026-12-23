@@ -105,7 +105,7 @@ class SettingsPage(Page):
         self.keep_sources = QCheckBox("Хранить исходники клипов с эфира (для редактора)")
         self.keep_sources.setToolTip("Примерно 20–40 МБ на клип в папке .sources")
         clips.addRow("Редактор клипов", self.keep_sources)
-        self.new_editor = QCheckBox("Новый редактор с таймлайном (пробный)")
+        self.new_editor = QCheckBox("Новый редактор с таймлайном")
         self.new_editor.setToolTip(
             "Кнопка «Редактировать» открывает окно с таймлайном: разрезы, удаление кусков, "
             "обрезка молчания. Без галочки — прежний редактор."

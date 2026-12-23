@@ -184,7 +184,7 @@ class ClipGrid(QListWidget):
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setMovement(QListView.Movement.Static)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setUniformItemSizes(True)
         self.setSpacing(6)
@@ -200,6 +200,7 @@ class ClipGrid(QListWidget):
         """
         item = self.currentItem()
         selected = item.data(ID_ROLE) if item else None
+        marked = set(self.selected_ids())
         loaded, scrolled = self.count(), self.verticalScrollBar().value()
         self.clips = list(clips)
         order = {clip["id"]: number for number, clip in enumerate(self.clips)}
@@ -218,7 +219,8 @@ class ClipGrid(QListWidget):
             position = order.get(selected, -1)
             # новые клипы сверху не должны выгрузить то, на что сейчас смотрят
             seen = order.get(anchor[0], -1) + BATCH // 2 if anchor and not rebuilt else 0
-            wanted = min(max(loaded, position + 1, seen, BATCH), len(self.clips))
+            last = max((order[i] for i in marked if i in order), default=-1)
+            wanted = min(max(loaded, position + 1, last + 1, seen, BATCH), len(self.clips))
             for row, clip in enumerate(self.clips[:wanted]):
                 current = self.item(row)
                 if current is None or current.data(ID_ROLE) != clip["id"]:
@@ -229,6 +231,9 @@ class ClipGrid(QListWidget):
                 self._remove(self.count() - 1)
             if position >= 0:
                 self.setCurrentRow(position)
+            if rebuilt or len(marked) > 1:  # выделение нескольких переживает обновление
+                for row in range(self.count()):
+                    self.item(row).setSelected(self.item(row).data(ID_ROLE) in marked)
             self.setUpdatesEnabled(True)
             self.doItemsLayout()
             bar = self.verticalScrollBar()
@@ -240,6 +245,16 @@ class ClipGrid(QListWidget):
         finally:
             self.setUpdatesEnabled(True)
             self._busy = False
+
+    def selected_ids(self) -> list[int]:
+        """Выделенные клипы в порядке списка."""
+        return [self.item(row).data(ID_ROLE) for row in range(self.count())
+                if self.item(row).isSelected()]
+
+    def selectAll(self) -> None:
+        """Ctrl+A выбирает весь список, а не только уже показанные карточки."""
+        self.load_more(len(self.clips) - self.count())
+        super().selectAll()
 
     def _anchor(self) -> tuple[int, int] | None:
         """(id, верх) первой видимой карточки; в самом начале списка — None."""

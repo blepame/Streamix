@@ -37,7 +37,6 @@ HISTORY = "tiktok_history.json"  # что и когда отправляли; с
 DAY = 24 * 3600
 TRACK_SECONDS = 3 * DAY  # дольше черновик не ждём
 KEEP_SECONDS = 7 * DAY
-DAILY_LIMIT = 5          # лимит TikTok на неразобранные черновики одного аккаунта за сутки
 DELIVERED = ("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE")
 FINAL = (*DELIVERED, "FAILED")
 # Файлы входа и истории меняют и отправка, и фоновая проверка.
@@ -155,13 +154,6 @@ def _record(folder: Path, publish_id: str, **values) -> None:
             temporary.replace(folder / HISTORY)
         except OSError as error:
             log.warning("История TikTok не записана: %s", error)
-
-
-def sent_today(folder: Path, account_id: str) -> int:
-    """Отправки из программы за последние 24 часа; отклонённые TikTok не считаются."""
-    now = time.time()
-    return sum(r.get("account") == account_id and now - r["sent"] < DAY
-               and r.get("status") != "FAILED" for r in history(folder))
 
 
 def waiting(folder: Path) -> list[dict]:
