@@ -121,7 +121,10 @@ def restore(segments: Segments, removed: Segments) -> Segments:
 
 
 class History:
-    """Состояния монтажа для «Отменить» и «Вернуть». Состояние — (куски, вырезанные паузы)."""
+    """Состояния монтажа для «Отменить» и «Вернуть».
+
+    Состояние — (куски, вырезанные паузы, слои дорожек).
+    """
 
     def __init__(self, state: tuple[Segments, Segments]):
         self.state = state
@@ -135,6 +138,11 @@ class History:
         self._redo.clear()
         self.state = state
         return True
+
+    def amend(self, state) -> None:
+        """Уточняет последнее действие: ползунок тянут, а «Отменить» возвращает разом."""
+        self.state = state
+        self._redo.clear()
 
     def undo(self) -> bool:
         if not self._undo:

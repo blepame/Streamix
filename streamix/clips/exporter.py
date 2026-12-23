@@ -8,9 +8,10 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from streamix.clips import smart, timeline
+from streamix.clips import overlays, smart, timeline
 from streamix.clips.banner import Banner, banner_graph
 from streamix.clips.composer import filter_graph
+from streamix.clips.layers import Layer, Layers
 from streamix.clips.presets import Preset
 from streamix.clips.timeline import Segments
 from streamix.clips.title import save_title
@@ -49,15 +50,39 @@ def cut_graph(segments: Segments, fps: float, has_audio: bool) -> tuple[str, flo
     return graph, sum(b - a for a, b in parts)
 
 
+def mix_graph(sounds: list[Layer], first_input: int, duration: float,
+              audio_source: str | None) -> str:
+    """Граф, подмешивающий звуки дорожек к звуку клипа; результат — [mix]."""
+    form = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    main = (f"{audio_source}{form},apad" if audio_source
+            else "anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp")
+    graph = f"{main},atrim=end={duration:.4f}[m0];"
+    for number, layer in enumerate(sounds):
+        length = min(layer.length, duration - layer.start)
+        chain = [form, f"atrim=end={length:.4f}", "asetpts=PTS-STARTPTS",
+                 f"volume={layer.volume:.3f}"]
+        if layer.fade_in:
+            chain.append(f"afade=t=in:d={layer.fade_in:.3f}")
+        if layer.fade_out:
+            chain.append(f"afade=t=out:st={max(layer.length - layer.fade_out, 0):.3f}"
+                         f":d={layer.fade_out:.3f}")
+        chain.append(f"adelay={round(layer.start * 1000)}:all=1")
+        graph += f"[{first_input + number}:a:0]{','.join(chain)}[s{number}m];"
+    names = "[m0]" + "".join(f"[s{number}m]" for number in range(len(sounds)))
+    return graph + f"{names}amix=inputs={len(sounds) + 1}:duration=first:normalize=0[mix];"
+
+
 def build_command(
     ffmpeg: str, info: MediaInfo, start: float, duration: float,
     output: Path, preset: Preset, encoder: str, banner: Banner | None = None,
     title: Path | None = None, camera: Path | None = None, plain: bool = False,
-    segments: Segments | None = None,
+    segments: Segments | None = None, sounds: list[Layer] | None = None,
+    pictures: list[tuple[Path, int, int, float, float]] | None = None, mute_main: bool = False,
 ) -> tuple[list[str], float]:
     """Команда и длительность результата.
 
     segments — куски исходника из редактора; start и duration тогда берутся из них.
+    sounds — звуки дорожек; pictures — (PNG, x, y, с какой секунды, по какую) поверх кадра.
     """
     fps = min(info.fps, 60.0) if info.fps >= 1 else 30.0
     cut, video_source, audio_source = "", "[0:v:0]", "[0:a:0]"
@@ -78,14 +103,33 @@ def build_command(
     title_number = 1 + bool(banner)
     camera_number = title_number + bool(title)
     camera_label = f"[{camera_number}:v]" if camera else ""
+    sounds, pictures = sounds or [], pictures or []
+    picture_number = camera_number + bool(camera)
+    sound_number = picture_number + len(pictures)
 
     def framed(output: str) -> str:
-        """Кадр 9:16, поверх него заголовок (под баннером)."""
+        """Кадр 9:16, поверх него заголовок и дорожки (всё это под баннером)."""
+        if not pictures:
+            return titled(output)
+        graph, below = titled("[t0]"), "[t0]"
+        for number, (_path, x, y, begin, end) in enumerate(pictures):
+            above = f"[t{number + 1}]"
+            graph += (f";{below}[{picture_number + number}:v]overlay={x}:{y}:"
+                      f"enable='gte(t,{begin:.3f})*lt(t,{end:.3f})'{above}")
+            below = above
+        return graph + f";{below}format=yuv420p{output}"
+
+    def titled(output: str) -> str:
         if plain:  # исходный кадр как есть, только пикселы, понятные TikTok
             return f"{video_source}setsar=1,format=yuv420p{output}"
         if not title:
             return filter_graph(preset, video_source, output, camera_label)
-        shown = f":enable='lte(t,{preset.title_seconds:g})'" if preset.title_seconds else ""
+        times = []
+        if preset.title_start:
+            times.append(f"gte(t,{preset.title_start:g})")
+        if preset.title_seconds:
+            times.append(f"lte(t,{preset.title_start + preset.title_seconds:g})")
+        shown = f":enable='{'*'.join(times)}'" if times else ""
         return (filter_graph(preset, video_source, "[framed]", camera_label)
                 + f";[framed][{title_number}:v]overlay=0:0{shown},format=yuv420p{output}")
 
@@ -96,18 +140,30 @@ def build_command(
     if camera:  # неподвижная картинка: ограничена по длине, иначе кодирование не кончится
         command += ["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{duration + 1:.3f}",
                     "-i", str(camera)]
+    for path, *_ in pictures:
+        command += ["-i", str(path)]
+    for layer in sounds:
+        command += ["-ss", f"{layer.offset:.3f}", "-t", f"{layer.length:.3f}", "-i", layer.path]
+    has_audio = info.has_audio or bool(sounds)
+    if sounds:
+        cut += mix_graph(sounds, sound_number, duration,
+                         audio_source if info.has_audio and not mute_main else None)
+        audio_source = "[mix]"
+    elif mute_main and info.has_audio:  # дорожка остаётся, но молчит
+        cut += f"{audio_source}volume=0[muted];"
+        audio_source = "[muted]"
     if banner:
-        extension, total = banner_graph(banner, duration, fps, info.has_audio, audio_source)
+        extension, total = banner_graph(banner, duration, fps, has_audio, audio_source)
         graph = cut + framed("[base]") + ";" + extension
         command += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]"]
     else:
         command += ["-t", f"{duration:.3f}", "-filter_complex", cut + framed("[v]"), "-map", "[v]"]
         total = duration
-        if info.has_audio:
-            command += ["-map", "[cuta]" if segments else "0:a:0"]
+        if has_audio:
+            command += ["-map", "0:a:0" if audio_source == "[0:a:0]" else audio_source]
         if info.fps > 60:
             command += ["-r", "60"]
-    if banner or info.has_audio:
+    if banner or has_audio:
         command += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     command += VIDEO_ARGS[encoder]
     return command + ["-movflags", "+faststart", "-f", "mp4", str(output)], total
@@ -148,6 +204,7 @@ def export_clip(
     on_progress: Callable[[float], None] | None = None,
     banner: Banner | None = None, plain: bool = False,
     segments: Segments | None = None, low_priority: bool = False,
+    layers: Layers = (), mute_main: bool = False,
 ) -> str:
     """Создаёт клип и возвращает использованный кодировщик: nvenc или software.
 
@@ -185,6 +242,7 @@ def export_clip(
     repacked = output.with_name(output.stem + ".repack.part.mp4")
     from_ts = is_ts(info.path)
     title = output.with_name(output.stem + ".title.part.png")
+    drawn: list[Path] = []
     try:
         if from_ts:  # иначе картинка отстанет от звука, см. media/ts.py
             info = replace(info, path=repack(ffmpeg, info.path, repacked, info.duration, cancel))
@@ -200,10 +258,32 @@ def export_clip(
         has_title = not plain and save_title(preset, title)
         if preset.title and not has_title and not plain:
             raise MediaError("Не удалось нарисовать заголовок клипа.")
+        sounds, pictures = [], []
+        total_length = duration
+        for layer in sorted(layers, key=lambda item: item.track):
+            if layer.muted or layer.start >= total_length - 0.05:  # выключен или за концом
+                continue
+            if layer.kind == "sound":
+                if not Path(layer.path).is_file():  # клип без музыки никто не просил
+                    raise MediaError(f"Файл звука не найден: {layer.path}")
+                sounds.append(layer)
+                continue
+            shown = overlays.picture(layer)
+            if shown is None:
+                if layer.kind == "text":
+                    continue  # пустая надпись
+                raise MediaError(f"Картинка не открывается: {layer.path}")
+            image, x, y = shown
+            path = output.with_name(f"{output.stem}.layer{len(pictures)}.part.png")
+            drawn.append(path)
+            if not image.save(str(path), "PNG"):
+                raise MediaError("Не удалось подготовить картинку для клипа.")
+            pictures.append((path, x, y, layer.start, layer.end))
         for encoder in encoders:
             command, total = build_command(
                 ffmpeg, info, start, duration, partial, preset, encoder, banner,
-                title if has_title else None, camera, plain, segments,
+                title if has_title else None, camera, plain, segments, sounds, pictures,
+                mute_main,
             )
             try:
                 run_ffmpeg(command, total, cancel, on_progress, low_priority)
@@ -224,3 +304,5 @@ def export_clip(
         partial.unlink(missing_ok=True)
         repacked.unlink(missing_ok=True)
         title.unlink(missing_ok=True)
+        for path in drawn:
+            path.unlink(missing_ok=True)

@@ -171,7 +171,22 @@ class StudioTests(unittest.TestCase):
         editor.redo()
         editor.move_edge(0, False, 13.0)
 
-        editor.preview.play()  # проигрывание по кускам доходит до конца
+        editor.timeline.set_playhead(0.0)
+        editor.preview.seek(0.0)
+        editor.preview.warm_now()  # заранее запущенное чтение достаётся проигрыванию
+        warm = editor.preview.player._warm
+        editor.preview.toggle()
+        self.assertIs(editor.preview.player.cancel, warm.cancel)
+        self.wait(lambda: editor.timeline.playhead > 0.5, 30)
+        editor.preview.toggle()  # пауза держит место, продолжение идёт с него же
+        self.assertFalse(editor.preview.playing)
+        held = editor.preview.playhead
+        end = time.monotonic() + 0.4
+        while time.monotonic() < end:
+            self.app.processEvents()
+        self.assertLess(editor.preview.playhead - held, 0.3)
+        editor.preview.toggle()
+        self.assertTrue(editor.preview.playing)
         self.wait(lambda: not editor.preview.playing, 30)
         self.assertGreater(editor.timeline.playhead, 3.0)
 

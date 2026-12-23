@@ -24,7 +24,7 @@ RANGES = {
     "cam_left": (0.0, 0.95), "cam_top": (0.0, 0.95),
     "cam_width": (0.05, 1.0), "cam_height": (0.05, 1.0), "cam_share": (0.2, 0.5),
     "title_size": (0.6, 1.6), "title_y": (0.0, 1.0),
-    "title_seconds": (0.0, 60.0),
+    "title_seconds": (0.0, 60.0), "title_start": (0.0, 3600.0),
 }
 
 
@@ -50,7 +50,8 @@ class Preset:
     title: str = ""           # надпись на клипе, пустая — без неё
     title_size: float = 1.0
     title_y: float = 0.12     # высота надписи; с веб-камерой она стоит на стыке
-    title_seconds: float = 0.0  # сколько секунд с начала клипа видна надпись; 0 — весь клип
+    title_seconds: float = 0.0  # сколько секунд видна надпись; 0 — до конца клипа
+    title_start: float = 0.0    # с какой секунды клипа; меняется на таймлайне редактора
 
     def normalized(self) -> "Preset":
         values = {}

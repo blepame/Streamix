@@ -54,6 +54,8 @@ class AudioOutput:
             ctypes.POINTER(handle_type), ctypes.c_uint, ctypes.POINTER(_Format),
             ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint,
         ]
+        for name in ("waveOutPause", "waveOutRestart"):
+            getattr(self._api, name).argtypes = [handle_type]
         for name in ("waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader"):
             getattr(self._api, name).argtypes = [handle_type, header, ctypes.c_uint]
         self._api.waveOutReset.argtypes = [handle_type]
@@ -92,6 +94,13 @@ class AudioOutput:
             if waited > 2:
                 raise AudioError("Устройство вывода звука перестало отвечать.")
             self._release()
+
+    def pause(self) -> None:
+        """Замирает на текущем отсчёте: очередь остаётся."""
+        self._api.waveOutPause(self._handle)
+
+    def resume(self) -> None:
+        self._api.waveOutRestart(self._handle)
 
     def close(self) -> None:
         if self._handle:

@@ -19,6 +19,7 @@ MAX_TEXT_WIDTH = WIDTH - 120
 PAD_X, PAD_Y, RADIUS, MARGIN = 28, 14, 14, 24
 # цвета самого видео, а не интерфейса: от темы они не зависят
 PLATE, INK = "#ffffff", "#111111"
+_FLAGS = int(Qt.AlignmentFlag.AlignHCenter) | int(Qt.TextFlag.TextWordWrap)
 
 
 def center_y(preset: Preset) -> float:
@@ -36,20 +37,20 @@ def _family() -> str:
     return found[0] if found else "Segoe UI"
 
 
-@lru_cache(maxsize=8)
-def _draw(text: str, size: float, center: float) -> QImage:
-    image = QImage(WIDTH, HEIGHT, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
+def _font(size: float) -> QFont:
     font = QFont(_family())
     font.setPixelSize(round(FONT_PIXELS * size))
     font.setWeight(QFont.Weight.Normal)
-    metrics = QFontMetricsF(font)
-    flags = int(Qt.AlignmentFlag.AlignHCenter) | int(Qt.TextFlag.TextWordWrap)
-    box = metrics.boundingRect(QRectF(0, 0, MAX_TEXT_WIDTH, HEIGHT / 3), flags, text)
-    width = min(box.width(), MAX_TEXT_WIDTH) + 2 * PAD_X
-    height = box.height() + 2 * PAD_Y
-    top = min(max(center - height / 2, MARGIN), HEIGHT - height - MARGIN)
-    plate = QRectF((WIDTH - width) / 2, top, width, height)
+    return font
+
+
+def _plate_size(text: str, font: QFont) -> tuple[float, float]:
+    box = QFontMetricsF(font).boundingRect(
+        QRectF(0, 0, MAX_TEXT_WIDTH, HEIGHT / 3), _FLAGS, text)
+    return min(box.width(), MAX_TEXT_WIDTH) + 2 * PAD_X, box.height() + 2 * PAD_Y
+
+
+def _paint_plate(image: QImage, plate: QRectF, font: QFont, text: str) -> None:
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
@@ -57,8 +58,29 @@ def _draw(text: str, size: float, center: float) -> QImage:
     painter.drawRoundedRect(plate, RADIUS, RADIUS)
     painter.setPen(QColor(INK))
     painter.setFont(font)
-    painter.drawText(plate.adjusted(PAD_X - 1, PAD_Y, -PAD_X + 1, -PAD_Y), flags, text)
+    painter.drawText(plate.adjusted(PAD_X - 1, PAD_Y, -PAD_X + 1, -PAD_Y), _FLAGS, text)
     painter.end()
+
+
+@lru_cache(maxsize=16)
+def text_plate(text: str, size: float) -> QImage:
+    """Надпись на плашке без пустых полей: для слоя текста, который ставят куда угодно."""
+    font = _font(size)
+    width, height = _plate_size(text, font)
+    image = QImage(round(width), round(height), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    _paint_plate(image, QRectF(0, 0, image.width(), image.height()), font, text)
+    return image
+
+
+@lru_cache(maxsize=8)
+def _draw(text: str, size: float, center: float) -> QImage:
+    image = QImage(WIDTH, HEIGHT, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    font = _font(size)
+    width, height = _plate_size(text, font)
+    top = min(max(center - height / 2, MARGIN), HEIGHT - height - MARGIN)
+    _paint_plate(image, QRectF((WIDTH - width) / 2, top, width, height), font, text)
     return image
 
 

@@ -85,6 +85,7 @@ def _fill(painter, image, source: QRectF, target: QRectF, zoom=1.0, x=0.5, y=0.5
 def compose(
     source: QImage | None, preset: Preset,
     banner: QImage | None = None, placement: Placement | None = None,
+    overlays: list | None = None,
 ) -> QImage:
     canvas = QImage(WIDTH, HEIGHT, QImage.Format.Format_RGB32)
     canvas.fill(QColor("#101116"))
@@ -128,6 +129,10 @@ def compose(
     title = title_image(preset)
     if title is not None:
         painter.drawImage(full, title)
+    for image, left, top in overlays or ():  # дорожки: размеры заданы для клипа 1080×1920
+        half = WIDTH / 1080
+        painter.drawImage(QRectF(left * half, top * half,
+                                 image.width() * half, image.height() * half), image)
     if banner is not None and placement is not None:
         scale = min(WIDTH * placement.width / banner.width(),
                     HEIGHT * placement.height / banner.height())

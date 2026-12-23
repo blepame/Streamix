@@ -10,19 +10,22 @@ import os
 import threading
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QPointF, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QKeySequence, QShortcut
+from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPalette
 from PySide6.QtWidgets import (
-    QCheckBox, QDoubleSpinBox, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
 from streamix.analysis import silence
 from streamix.analysis.sounds import SoundModelError
-from streamix.clips import preview, timeline
+from streamix.clips import layers as tracks
+from streamix.clips import overlays, preview, timeline
 from streamix.clips.banner import banner_from_settings, keying_from_settings
 from streamix.clips.exporter import export_clip, make_thumbnail
 from streamix.clips.presets import Preset, PresetManager
@@ -33,10 +36,12 @@ from streamix.media.probe import probe
 from streamix.media.runner import Cancelled
 from streamix.media.stream import stream_ffmpeg
 from streamix.media.ts import seek_args
-from streamix.ui import studio_drag, workers
-from streamix.ui.compose import WIDTH, Placement
+from streamix.ui import mixer, studio_drag, workers
+from streamix.ui.compose import HEIGHT, WIDTH, Placement
 from streamix.ui.editor import preset_from_json
+from streamix.ui.frame_cache import FrameCache
 from streamix.ui.frame_controls import FrameControls
+from streamix.ui.layer_panel import LayerPanel
 from streamix.ui.pages.common import label
 from streamix.ui.preview import Preview, Screen, show_playing
 from streamix.ui.tiktok_panel import run_in_background
@@ -45,9 +50,29 @@ from streamix.ui.timeline_widget import PEAK_STEP, TimelineWidget
 log = logging.getLogger(__name__)
 
 MARGIN_SECONDS = 60.0  # на столько клип можно растянуть за прежние края
+PICTURE_SECONDS = 3.0  # столько сначала держится новая картинка
+TEXT_SECONDS = 1.0     # и новая надпись
+VK_S, VK_T, VK_Y, VK_Z = 0x53, 0x54, 0x59, 0x5A  # коды клавиш Windows, от раскладки не зависят
 PLAY_WIDTH = 640       # предпросмотр меньше готового клипа: меньше нагрузка во время эфира
-SCREEN = (270, 480)   # наименьший предпросмотр; дальше растёт вместе с окном
+SCREEN = (162, 288)   # наименьший предпросмотр; дальше растёт вместе с окном
+TALL = 900            # экран или окно ниже этого: таймлайн компактнее
 SIDE_WIDTH = 520      # настройки кадра шире не нужны, всё остальное — предпросмотру
+
+
+class Extras(NamedTuple):
+    """Заголовок и баннер в монтаже: их тоже двигают на таймлайне и отменяют."""
+
+    title: str
+    title_start: float
+    title_seconds: float  # 0 — до конца клипа
+    banner: bool
+    banner_moment: float  # доля клипа 0..1
+    banner_seconds: float  # сколько показывать неподвижную картинку
+
+
+def title_on(preset: Preset, moment: float) -> bool:
+    end = preset.title_start + preset.title_seconds if preset.title_seconds else 1e9
+    return preset.title_start - 1e-3 <= moment <= end
 
 
 def read_media(ffmpeg: str, info, low: float, high: float, cancel: threading.Event):
@@ -85,6 +110,7 @@ class DragScreen(Screen):
 
     dragged = Signal(str, float, float)  # слой, смещение в координатах кадра compose
     zoomed = Signal(str, float)
+    picked = Signal(int)                 # щёлкнули по картинке или надписи дорожки
 
     def __init__(self):
         super().__init__()
@@ -93,7 +119,18 @@ class DragScreen(Screen):
         self.preset = Preset()
         self._part = ""
         self._last = QPointF()
+        self.items_at = lambda: []       # [(номер слоя, QRectF в координатах кадра)] снизу вверх
         self.setMouseTracking(True)
+
+    def _what(self, point: QPointF) -> str:
+        """Слой дорожки лежит поверх кадра, поэтому проверяется первым."""
+        for number, rect in reversed(self.items_at()):
+            if rect.contains(point):
+                return f"layer:{number}"
+        return studio_drag.hit(self.preset, point.x(), point.y())
+
+    def margin_color(self):
+        return self.palette().color(QPalette.ColorRole.Window)  # поля в цвет темы, не чёрные
 
     def _frame(self, point: QPointF) -> QPointF:
         target = self.target()
@@ -102,12 +139,14 @@ class DragScreen(Screen):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self._last = self._frame(event.position())
-            self._part = studio_drag.hit(self.preset, self._last.x(), self._last.y())
+            self._part = self._what(self._last)
+            if self._part.startswith("layer:"):
+                self.picked.emit(int(self._part[6:]))
 
     def mouseMoveEvent(self, event):
         point = self._frame(event.position())
         if not self._part:
-            part = studio_drag.hit(self.preset, point.x(), point.y())
+            part = self._what(point)
             self.setCursor(Qt.CursorShape.SizeVerCursor if part in ("divider", "title")
                            else Qt.CursorShape.OpenHandCursor)
             return
@@ -119,7 +158,7 @@ class DragScreen(Screen):
 
     def wheelEvent(self, event):
         point = self._frame(event.position())
-        part = studio_drag.hit(self.preset, point.x(), point.y())
+        part = self._what(point)
         self.zoomed.emit("video" if part == "divider" else part, event.angleDelta().y() / 120)
         event.accept()
 
@@ -132,14 +171,20 @@ class EditorPreview(Preview):
 
     def __init__(self, settings: SettingsManager):
         self.segments: timeline.Segments = ()
+        self.layers: tracks.Layers = ()
+        self.sounds: dict = {}  # путь -> прочитанный звук файла
         self.playhead = 0.0
         self.peek = None  # кадр исходника, который показывают вместо указателя (подрезка)
         self._played_from = 0.0
+        self.paused = False
+        self.closed = False
+        self.main_muted = False  # звук самого клипа выключен на его дорожке
         super().__init__(settings)
         self.choose_button.hide()
         self.play_button.hide()  # кнопка «Играть» стоит в панели таймлайна
         self.time.hide()
         screen = DragScreen()
+        screen.items_at = self.item_rects
         self.layout().replaceWidget(self.screen, screen)
         self.screen.hide()
         self.screen.deleteLater()
@@ -152,6 +197,10 @@ class EditorPreview(Preview):
         self.message.setMinimumWidth(0)
         self.message.setMaximumWidth(16777215)
         self.player.finished.connect(self._ended)
+        self._warm_timer = QTimer(self)  # пока мышью водят по таймлайну, FFmpeg не запускается
+        self._warm_timer.setSingleShot(True)
+        self._warm_timer.setInterval(150)
+        self._warm_timer.timeout.connect(self._warm_up)
 
     @property
     def position(self) -> float:
@@ -162,18 +211,95 @@ class EditorPreview(Preview):
             moment = timeline.source_time(self.segments, self.playhead)[1]
         return min(moment, max(self.info.duration - 0.1, 0))
 
+    def redraw(self) -> None:
+        preset = self.preset
+        if preset.title and not title_on(preset, self.playhead):
+            self.preset = replace(preset, title="")
+        if isinstance(self.screen, DragScreen):
+            self.screen.preset = self.preset
+        banner = self.banner_image
+        if self.banner and not self.playing:  # стоп-кадр: баннер только там, где он стоит
+            start = timeline.length(self.segments) * self.moment
+            if not start - 0.05 <= self.playhead <= start + self.banner.duration:
+                self.banner_image = None
+        try:
+            super().redraw()
+        finally:
+            self.preset, self.banner_image = preset, banner
+
+    def _shown_items(self) -> list:
+        """[(номер, картинка, левый край, верх)] в размерах клипа — то, что видно сейчас."""
+        moment = min(self.playhead, max(timeline.length(self.segments) - 0.05, 0.0))
+        found = []
+        for number, layer in tracks.visible(self.layers, moment):
+            shown = overlays.picture(layer)
+            if shown:
+                found.append((number, *shown))
+        return found
+
+    def overlays(self) -> list:
+        return [item[1:] for item in self._shown_items()]
+
+    def item_rects(self) -> list:
+        half = WIDTH / 1080
+        return [(number, QRectF(x * half, y * half, image.width() * half, image.height() * half))
+                for number, image, x, y in self._shown_items()]
+
     def set_preset(self, preset: Preset) -> None:
         if isinstance(self.screen, DragScreen):
             self.screen.preset = preset
         super().set_preset(preset)
 
+    @property
+    def playing(self) -> bool:
+        return self.player.cancel is not None and not self.paused
+
+    def toggle(self) -> None:
+        """Пауза не останавливает чтение, поэтому продолжение мгновенное."""
+        if self.paused:
+            self.paused = False
+            self.player.resume()
+            show_playing(self.play_button, True)
+            self.playing_changed.emit(True)
+        elif self.playing:
+            self.player.pause()
+            self.paused = True
+            if self._playing_frame:
+                self.source = self._playing_frame
+            show_playing(self.play_button, False)
+            self.playing_changed.emit(False)
+        else:
+            self.play()
+
+    def request_frame(self) -> None:
+        cache = self.player.cache
+        image = cache.frame(self.position) if cache and self.info else None
+        if image is not None and self.preset.mode != "smart":  # кадр уже в памяти
+            if self._task:
+                self._again = True  # старое чтение не должно остаться на экране
+            self.source = image
+            self.source_changed.emit(image)
+            self.redraw()
+        else:
+            super().request_frame()
+        if self.info and not self._warm_timer.isActive():
+            self._warm_timer.start()
+
+    def set_banner(self, *args, **kwargs) -> None:
+        if self.paused:  # баннер входит в запуск: продолжать старый нельзя
+            self.stop()
+        super().set_banner(*args, **kwargs)
+
     def seek(self, moment: float) -> None:
         self.peek = None
         playing = self.playing
+        if self.paused:
+            self.stop()
         self.playhead = moment
         if playing:
             self.play()
         else:
+            self._warm_timer.stop()
             self.request_frame()
 
     def show_source(self, moment: float) -> None:
@@ -181,10 +307,8 @@ class EditorPreview(Preview):
         self.peek = moment
         self.request_frame()
 
-    def play(self) -> None:
-        ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
-        if not ffmpeg or not self.info or not self.segments:
-            return
+    def _plan(self) -> tuple[list, float, float]:
+        """(куски исходника от указателя, откуда по ленте, где на остатке стоит баннер)."""
         total = timeline.length(self.segments)
         start = self.playhead if self.playhead < total - 0.2 else 0.0
         pieces, passed = [], 0.0
@@ -196,13 +320,44 @@ class EditorPreview(Preview):
             passed += size
         # Баннер стоит на своём месте всего клипа, а не того остатка, что играет.
         rest = total - start
-        moment = (total * self.moment - start) / max(rest, 0.1)
+        # баннер в самом начале или конце всё равно должен сыграть: хотя бы на кадр внутри
+        frame = 1 / preview.FPS
+        banner_at = min(max(total * self.moment, frame), max(total - 2 * frame, frame))
+        return pieces, start, (banner_at - start) / max(rest, 0.1)
+
+    def warm_again(self) -> None:
+        """Заранее запущенное чтение заменяется кадрами из памяти."""
+        if self.player.cancel is None:
+            self.player.cool()
+            self.warm_now()
+
+    def warm_now(self) -> None:
+        self._warm_timer.stop()
+        self._warm_up()
+
+    def _warm_up(self) -> None:
+        ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
+        if (self.closed or not ffmpeg or not self.info or not self.segments
+                or self.peek is not None or self.player.cancel is not None):
+            return
+        self.player.width = PLAY_WIDTH
+        self.player.warm(ffmpeg, self.info, self._plan()[0][0])
+
+    def play(self) -> None:
+        ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
+        if not ffmpeg or not self.info or not self.segments:
+            return
+        self._warm_timer.stop()
+        self.paused = False
+        pieces, start, moment = self._plan()
         self.peek = None
         self._playing_frame, self._playing_banner = None, None
         self._played_from, self._shown = start, 0
         self.player.loop = False
         self.player.width = PLAY_WIDTH
         self.player.pieces = pieces
+        self.player.mix_start = start
+        self.player.mix = self._mix
         self.player.start(ffmpeg, self.info, pieces[0][0],
                           self.banner if 0 < moment < 1 else None, moment)
         show_playing(self.play_button, True)
@@ -210,9 +365,25 @@ class EditorPreview(Preview):
 
     def stop(self) -> None:
         was_playing = self.playing
+        self.paused = False
         super().stop()
         if was_playing:
             self.playing_changed.emit(False)
+        if self.info and not self.closed:
+            self._warm_timer.start()
+
+    def release(self) -> None:
+        """Окно закрывается: ни одного FFmpeg не остаётся."""
+        self.closed = True
+        self._warm_timer.stop()
+        self.stop()
+        self.player.cool()
+        self.player.cache = None  # память освобождается сразу
+
+    def _mix(self, moment: float, chunk: bytes) -> bytes:
+        if self.main_muted:
+            chunk = bytes(len(chunk))
+        return mixer.mix(chunk, moment, self.layers, self.sounds)
 
     def _move_slider(self) -> None:
         self.playhead = min(self._played_from + self._shown / preview.FPS,
@@ -240,6 +411,9 @@ class StudioEditor(QWidget):
         self._silence_task = None
         self._voice = None  # где слышен голос; считается один раз
         self._media_task = None
+        self._cache_task = None
+        self._sound_tasks: dict = {}  # путь -> (задача, что сделать по готовности)
+        self._merge = ("", 0.0)       # какое действие ещё уточняется (тянут ползунок)
         self._cancel = threading.Event()
         self._closing = threading.Event()
         self.setWindowTitle(f"Редактор: {self.clip['title']}")
@@ -253,20 +427,29 @@ class StudioEditor(QWidget):
         project = timeline.load_project(self.project_file, self.clip["source_path"], self._base())
         preset = preset_from_json(self.clip["preset_json"],
                                   presets.get(self.clip["preset_name"] or ""))
-        state = (((round(start, 3), round(end, 3)),), ())
+        state = (((round(start, 3), round(end, 3)),), (), ())
         banner = bool(json.loads(self.clip["banner_info"] or "null"))
         pause = 1.5
+        self.main_muted = False
+        moment = settings.current.banner_moment / 100
+        seconds = float(settings.current.banner_still_seconds)
         if project:
             try:
                 segments = timeline.clean(project["segments"], 0.0, 10 ** 7)
                 removed = timeline.clean(project["removed"], 0.0, 10 ** 7)
                 if segments:
-                    state = (segments, removed)
+                    state = (segments, removed, tracks.from_dicts(project.get("layers")))
                 preset = preset_from_json(json.dumps(project["preset"]), preset)
                 banner, pause = bool(project["banner"]), float(project["pause"])
+                self.main_muted = bool(project.get("main_muted", False))
+                moment = float(project.get("banner_moment", moment))
+                seconds = float(project.get("banner_seconds", seconds))
             except (KeyError, TypeError, ValueError) as error:
                 log.warning("Проект монтажа повреждён: %s", error)
-        self.history = timeline.History(state)
+        extras = Extras(preset.title, preset.title_start, preset.title_seconds,
+                        banner and bool(settings.current.banner_path), moment, seconds)
+        self.history = timeline.History((*state, extras))
+        self._banner_applied = None
         self.low = max(min(start - MARGIN_SECONDS, state[0][0][0]), 0.0)
         self.high = max(end, state[0][-1][1])
 
@@ -278,9 +461,11 @@ class StudioEditor(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.controls)
         side = QVBoxLayout()
+        self.layer_panel = LayerPanel()
+        side.addWidget(self.layer_panel)
         side.addWidget(scroll, 1)
         self.banner_box = QCheckBox("С баннером (настраивается в Пресеты → Баннер)")
-        self.banner_box.setChecked(banner and bool(settings.current.banner_path))
+        self.banner_box.setChecked(extras.banner)
         self.banner_box.setEnabled(bool(settings.current.banner_path))
         side.addWidget(self.banner_box)
         side.addWidget(label(
@@ -303,7 +488,7 @@ class StudioEditor(QWidget):
         tools.addWidget(self.play_button)
         self.split_button = self._tool(tools, "Разрезать", "S: разрезать в месте указателя",
                                        self.split)
-        self.delete_button = self._tool(tools, "Удалить кусок", "Delete: убрать выбранный кусок",
+        self.delete_button = self._tool(tools, "Удалить", "Delete: убрать выбранный кусок видео или слой дорожки",
                                         self.delete)
         self.undo_button = self._tool(tools, "Отменить", "Ctrl+Z", self.undo)
         self.redo_button = self._tool(tools, "Вернуть", "Ctrl+Y", self.redo)
@@ -321,6 +506,10 @@ class StudioEditor(QWidget):
         self.pause_box.setValue(pause)
         self.pause_box.valueChanged.connect(self._pause_changed)
         tools.addWidget(self.pause_box)
+        tools.addSpacing(12)
+        self._tool(tools, "+ Звук", "Музыка или звук из файла, с места указателя",
+                   lambda: self.choose("sound"))
+        self._tool(tools, "+ Картинка", "Картинка поверх кадра", lambda: self.choose("image"))
         tools.addStretch()
         self.length_info = label("", "muted")
         self.length_info.setWordWrap(False)
@@ -353,23 +542,32 @@ class StudioEditor(QWidget):
         self._project_timer.timeout.connect(self.save_project)
 
         self.controls.changed.connect(self.preview.set_preset)
-        self.controls.changed.connect(lambda _: self._project_timer.start())
+        self.controls.changed.connect(self._controls_changed)
         self.preview.source_changed.connect(self.controls.source.show_frame)
         self.preview.moved.connect(self.timeline.set_playhead)
         self.preview.playing_changed.connect(
             lambda playing: show_playing(self.play_button, playing))
         self.preview.screen.dragged.connect(self._dragged)
         self.preview.screen.zoomed.connect(self._zoomed)
-        self.banner_box.toggled.connect(self._apply_banner)
-        self.banner_box.toggled.connect(lambda _: self._project_timer.start())
+        self.banner_box.toggled.connect(lambda on: self._edit_extras(banner=on))
+        self.preview.banner_loaded.connect(lambda _: self._show_special())
+        self.timeline.special_selected.connect(self.select_special)
+        self.timeline.special_moved.connect(self._special_moved)
         self.timeline.seeked.connect(self.preview.seek)
+        self.timeline.released.connect(self.preview.warm_now)
         self.timeline.peeked.connect(self.preview.show_source)
         self.timeline.edge_moved.connect(self.move_edge)
-        self.timeline.selected.connect(lambda _: self._buttons())
-        for keys, action in (("S", self.split), ("Ы", self.split), ("Delete", self.delete),
-                             ("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo),
-                             ("Ctrl+Shift+Z", self.redo)):
-            QShortcut(QKeySequence(keys), self).activated.connect(action)
+        self.timeline.selected.connect(self._video_selected)
+        self.timeline.layer_selected.connect(self.select_layer)
+        self.timeline.layers_changed.connect(self._edit_layers)
+        self.timeline.files_dropped.connect(self.add_files)
+        self.timeline.mute_toggled.connect(self.toggle_mute)
+        self.preview.main_muted = self.timeline.main_muted = self.main_muted
+        self.preview.screen.picked.connect(self.select_layer)
+        self.layer_panel.changed.connect(self._layer_edited)
+        # Enter — надпись набрана: пробел и клавиши монтажа снова работают.
+        self.layer_panel.text.returnPressed.connect(self.layer_panel.text.clearFocus)
+        QApplication.instance().installEventFilter(self)  # клавиши, см. eventFilter
 
         self.preview.set_preset(self.controls.preset)
         self._apply_banner()
@@ -377,6 +575,57 @@ class StudioEditor(QWidget):
         self._project_timer.stop()  # открытие окна проект не меняет
         self.preview.load(Path(self.clip["source_path"]))
         self._load_media()
+        self._load_cache()
+        for path in {layer.path for layer in self.layers if layer.kind == "sound"}:
+            self._read_sound(path)
+
+    def eventFilter(self, watched, event) -> bool:
+        """Клавиши монтажа по их месту на клавиатуре: раскладка значения не имеет."""
+        if (event.type() != QEvent.Type.KeyPress or not isinstance(watched, QWidget)
+                or watched.window() is not self):
+            return False
+        if isinstance(watched, (QLineEdit, QAbstractSpinBox)):  # там печатают
+            return False
+        code, key = event.nativeVirtualKey(), event.key()
+        modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        action = None
+        if modifiers == Qt.KeyboardModifier.NoModifier:
+            if code == VK_S:
+                action = self.split
+            elif code == VK_T:
+                action = self.add_text
+            elif key == Qt.Key.Key_Delete:
+                action = self.delete
+            elif not isinstance(watched, (QSlider, QComboBox)):  # им стрелки нужны самим
+                step = {Qt.Key.Key_Left: -1 / preview.FPS, Qt.Key.Key_Right: 1 / preview.FPS,
+                        Qt.Key.Key_Home: -1e6, Qt.Key.Key_End: 1e6}.get(key)
+                if step is not None:
+                    action = lambda: self.step(step)
+        elif modifiers == ctrl:
+            action = {VK_Z: self.undo, VK_Y: self.redo}.get(code)
+        elif modifiers == ctrl | Qt.KeyboardModifier.ShiftModifier and code == VK_Z:
+            action = self.redo
+        if action is None:
+            return False
+        action()
+        return True
+
+    def step(self, seconds: float) -> None:
+        """Указатель на кадр влево или вправо, Home и End — в начало и конец."""
+        self.timeline.set_playhead(self.preview.playhead + seconds)
+        self.preview.seek(self.timeline.playhead)
+        self.preview.warm_now()
+
+    def toggle_mute(self, group: str, track: int) -> None:
+        if group == "main":
+            self.main_muted = not self.main_muted
+            self.preview.main_muted = self.timeline.main_muted = self.main_muted
+            self.timeline.update()
+            self._project_timer.start()
+        else:
+            self._merge = ("", 0.0)
+            self._edit_layers(tracks.toggle_mute(self.layers, group, track))
 
     def present(self, beside: QWidget | None = None) -> None:
         """Показывает окно там же и такого же размера, как в прошлый раз.
@@ -418,11 +667,16 @@ class StudioEditor(QWidget):
     @property
     def reading(self) -> bool:
         """Фоновые чтения ещё идут: до их конца окно нельзя уничтожать."""
-        return bool(self._media_task or self._silence_task or self.preview.busy)
+        return bool(self._media_task or self._cache_task or self._silence_task
+                    or self._sound_tasks or self.preview.busy)
 
     @property
     def segments(self) -> timeline.Segments:
         return self.history.state[0]
+
+    @property
+    def layers(self) -> tracks.Layers:
+        return self.history.state[2]
 
     def _ffmpeg(self) -> str | None:
         ffmpeg = find_tool("ffmpeg", self.settings.current.ffmpeg_dir)
@@ -461,15 +715,51 @@ class StudioEditor(QWidget):
 
         self._media_task = run_in_background(job, done, failed)
 
+    def _load_cache(self) -> None:
+        """Кадры и звук окна читаются в память: после этого перемотка мгновенная."""
+        ffmpeg = self._ffmpeg()
+        ffprobe = find_tool("ffprobe", self.settings.current.ffmpeg_dir)
+        if not ffmpeg or not ffprobe:
+            return
+        source, low, cancel = Path(self.clip["source_path"]), self.low, self._closing
+        high, first = self.high + MARGIN_SECONDS, self.segments[0][0]
+
+        def job():
+            info = probe(ffprobe, source)
+            cache = FrameCache(low, min(high, info.duration), PLAY_WIDTH)
+            self.preview.player.cache = cache  # готовая часть годится сразу
+            try:
+                cache.load(ffmpeg, info, cancel, first)
+            except Cancelled:
+                pass
+
+        def done(_result):
+            self._cache_task = None
+            if not cancel.is_set():
+                self.status.setText("Предпросмотр готов: перемотка без задержки.")
+                self.preview.warm_again()
+
+        def failed(text):
+            self._cache_task = None
+            if not cancel.is_set():
+                log.warning("Кадры в память не прочитаны: %s", text)
+
+        self.status.setText("Готовлю быстрый предпросмотр…")
+        self._cache_task = run_in_background(job, done, failed)
+
     # --- монтаж
 
     def _show_state(self) -> None:
-        segments, removed = self.history.state
-        self.preview.stop()
-        self.preview.segments = segments
-        self.timeline.set_segments(segments)
+        segments, removed = self.history.state[:2]
+        self._apply_extras()
+        if segments != self.preview.segments:  # другое видео: играть нужно заново
+            self.preview.stop()
+            self.preview.segments = segments
+            self.timeline.set_segments(segments)
+            self.preview.seek(self.timeline.playhead)
         total = timeline.length(segments)
-        self.preview.seek(self.timeline.playhead)
+        self._show_special()
+        self._show_layers()
         self.controls.set_clip_length(total)
         self.length_info.setText(f"Длина клипа: {total:.1f} с")
         self.silence_box.blockSignals(True)
@@ -478,19 +768,159 @@ class StudioEditor(QWidget):
         self._buttons()
         self._project_timer.start()
 
+    def _show_layers(self) -> None:
+        """Дорожки меняются на ходу: проигрывание не прерывается."""
+        layers = self.layers
+        current = self.timeline.current_layer
+        if current >= len(layers):
+            current = -1
+        self.preview.layers = layers
+        self.timeline.set_layers(layers, current)
+        if current >= 0:
+            self.timeline.current_special = ""
+        self._show_panel()
+        if not self.preview.playing:
+            self.preview.redraw()
+
+    @property
+    def extras(self) -> Extras:
+        return self.history.state[3]
+
+    def _show_panel(self) -> None:
+        """Свойства того, что выбрано: слоя или заголовка."""
+        number = self.timeline.current_layer
+        if 0 <= number < len(self.layers):
+            self.layer_panel.show_layer(self.layers[number])
+        elif self.timeline.current_special == "title" and self.extras.title:
+            self.layer_panel.show_layer(tracks.Layer(
+                "text", 0.0, 1.0, text=self.extras.title,
+                size=self.controls.preset.title_size), "Заголовок")
+        else:
+            self.layer_panel.show_layer(None)
+
+    def _show_special(self) -> None:
+        extras, total = self.extras, timeline.length(self.segments)
+        special = {}
+        if extras.title:
+            start = min(extras.title_start, max(total - 0.5, 0.0))
+            size = min(extras.title_seconds or total, total - start)
+            special["title"] = (start, size, extras.title, True)
+        if extras.banner:
+            banner = self.preview.banner
+            still = banner is not None and banner.still
+            size = extras.banner_seconds if still or banner is None else banner.duration
+            name = Path(self.settings.current.banner_path).name
+            special["banner"] = (extras.banner_moment * total, size,
+                                 f"{name}: клип замирает на {size:.1f} с", still)
+        self.timeline.set_special(special, self.timeline.current_special)
+
+    def _apply_extras(self) -> None:
+        """Переносит заголовок и баннер из монтажа в кадр и предпросмотр."""
+        extras, preset = self.extras, self.controls.preset
+        wanted = replace(preset, title=extras.title, title_start=extras.title_start,
+                         title_seconds=extras.title_seconds).normalized()
+        if wanted != preset:
+            self.controls.set_preset(wanted)
+            self.preview.set_preset(wanted)
+        self.banner_box.blockSignals(True)
+        self.banner_box.setChecked(extras.banner)
+        self.banner_box.blockSignals(False)
+        if (extras.banner, extras.banner_moment, extras.banner_seconds) != self._banner_applied:
+            self._apply_banner()
+
+    def _edit_extras(self, merge: str = "", **values) -> None:
+        state = (*self.history.state[:3], self.extras._replace(**values))
+        if state == self.history.state:
+            return
+        now = time.monotonic()
+        if merge and merge == self._merge[0] and now - self._merge[1] < 1.0:
+            self.history.amend(state)
+        else:
+            self.history.do(state)
+        self._merge = (merge, now)
+        self._apply_extras()
+        self._show_special()
+        self._show_panel()
+        self._buttons()
+        self.preview.redraw()
+        self._project_timer.start()
+
+    def _controls_changed(self, preset: Preset) -> None:
+        self._project_timer.start()
+        changed = (preset.title, preset.title_start, preset.title_seconds)
+        if changed != self.extras[:3]:  # заголовок меняли слева: таймлайн повторяет
+            self._edit_extras("controls", title=preset.title, title_start=preset.title_start,
+                              title_seconds=preset.title_seconds)
+        else:
+            self._show_panel()
+
+    def select_special(self, name: str) -> None:
+        self.timeline.current, self.timeline.current_layer = -1, -1
+        self.timeline.current_special = name
+        self._show_layers()
+        self._buttons()
+        if name == "banner":
+            self.status.setText("Баннер тяните по таймлайну; Delete убирает его из клипа.")
+
+    def _special_moved(self, name: str, start: float, size: float) -> None:
+        total = timeline.length(self.segments)
+        self._merge = ("", 0.0)
+        if name == "banner":
+            values = {"banner_moment": round(min(max(start / total, 0.0), 1.0), 4)}
+            if self.preview.banner is not None and self.preview.banner.still:
+                values["banner_seconds"] = round(min(max(size, 0.5), 30.0), 1)
+            self._edit_extras(**values)
+        else:  # дотянули до конца клипа — значит, до конца, даже если клип удлинят
+            seconds = 0.0 if start + size >= total - 0.05 else round(min(size, 60.0), 2)
+            self._edit_extras(title_start=round(start, 2), title_seconds=seconds)
+
     def _buttons(self) -> None:
-        self.delete_button.setEnabled(self.timeline.current >= 0 and len(self.segments) > 1)
+        self.delete_button.setEnabled(
+            bool(self.timeline.current_special) or self.timeline.current_layer >= 0
+            or (self.timeline.current >= 0 and len(self.segments) > 1))
         self.undo_button.setEnabled(self.history.can_undo)
         self.redo_button.setEnabled(self.history.can_redo)
 
     def _edit(self, segments: timeline.Segments, removed: timeline.Segments | None = None) -> None:
-        if self.history.do((segments, self.history.state[1] if removed is None else removed)):
+        self._merge = ("", 0.0)
+        removed = self.history.state[1] if removed is None else removed
+        if self.history.do((segments, removed, self.layers, self.extras)):
             self._show_state()
 
+    def _edit_layers(self, layers: tracks.Layers, merge: str = "") -> None:
+        """merge — имя действия, которое тянется: «Отменить» вернёт его целиком."""
+        state = (*self.history.state[:2], layers, self.extras)
+        if state == self.history.state:
+            return
+        now = time.monotonic()
+        if merge and merge == self._merge[0] and now - self._merge[1] < 1.0:
+            self.history.amend(state)
+        else:
+            self.history.do(state)
+        self._merge = (merge, now)
+        self._show_layers()
+        self._buttons()
+        self._project_timer.start()
+
     def split(self) -> None:
-        self._edit(timeline.split(self.segments, self.timeline.playhead))
+        number = self.timeline.current_layer
+        if number >= 0:
+            self._edit_layers(tracks.split(self.layers, number, self.timeline.playhead))
+        else:
+            self._edit(timeline.split(self.segments, self.timeline.playhead))
 
     def delete(self) -> None:
+        special = self.timeline.current_special
+        if special:
+            self.timeline.current_special = ""
+            self._edit_extras(**({"title": ""} if special == "title" else {"banner": False}))
+            return
+        number = self.timeline.current_layer
+        if number >= 0:
+            layers = tracks.remove(self.layers, number)
+            self.timeline.current_layer = -1
+            self._edit_layers(layers)
+            return
         number = self.timeline.current
         if not 0 <= number < len(self.segments):
             self.status.setText("Сначала щёлкните по куску, который нужно убрать.")
@@ -507,18 +937,136 @@ class StudioEditor(QWidget):
         self._edit(timeline.move_edge(self.segments, number, left, value, self.low, self.high))
 
     def undo(self) -> None:
+        self._merge = ("", 0.0)
         if self.history.undo():
+            self.timeline.current_layer = -1  # номера слоёв могли смениться
             self._show_state()
 
     def redo(self) -> None:
+        self._merge = ("", 0.0)
         if self.history.redo():
+            self.timeline.current_layer = -1
             self._show_state()
+
+    # --- дорожки
+
+    def select_layer(self, number: int) -> None:
+        self.timeline.current_layer = number
+        self.timeline.current_special = ""
+        if number >= 0:
+            self.timeline.current = -1
+        self._show_layers()
+        self._buttons()
+
+    def _video_selected(self, _number: int) -> None:
+        self.timeline.current_layer = -1
+        self.timeline.current_special = ""
+        self._show_layers()
+        self._buttons()
+
+    def _layer_edited(self, field: str, value) -> None:
+        if self.timeline.current_special == "title":
+            if field == "size":
+                self._set_preset(replace(self.controls.preset, title_size=value).normalized())
+            elif value.strip():  # пустое поле, пока перепечатывают, заголовок не убирает
+                self._edit_extras("title", title=" ".join(value.split()))
+            return
+        number = self.timeline.current_layer
+        if 0 <= number < len(self.layers):
+            layer = replace(self.layers[number], **{field: value}).normalized()
+            layers = self.layers[:number] + (layer,) + self.layers[number + 1:]
+            self._edit_layers(layers, f"{field}:{number}")
+
+    def _place(self, layer: tracks.Layer) -> None:
+        layers, number = tracks.add(self.layers, layer)
+        self.timeline.current, self.timeline.current_layer = -1, number
+        self._edit_layers(layers)
+
+    def choose(self, kind: str) -> None:
+        types = tracks.SOUND_TYPES if kind == "sound" else tracks.IMAGE_TYPES
+        title = "Звук или музыка" if kind == "sound" else "Картинка"
+        masks = " ".join(f"*{suffix}" for suffix in types)
+        paths, _ = QFileDialog.getOpenFileNames(self, title, "", f"{title} ({masks})")
+        if paths:
+            self.add_files(paths, self.timeline.playhead, 0)
+
+    def add_files(self, paths: list[str], moment: float, track: int = 0,
+                  sound_track: int = 0) -> None:
+        total = timeline.length(self.segments)
+        moment = min(moment, max(total - tracks.MIN_LENGTH, 0.0))
+        for path in paths:
+            suffix = Path(path).suffix.lower()
+            if suffix in tracks.IMAGE_TYPES:
+                layer = tracks.Layer("image", moment,
+                                     max(min(PICTURE_SECONDS, total - moment), 1.0),
+                                     track, path=path, y=0.3)
+                if overlays.picture(layer) is None:
+                    self.status.setText(f"Картинка не открывается: {Path(path).name}")
+                else:
+                    self._place(layer)
+            elif suffix in tracks.SOUND_TYPES:
+                self._read_sound(path, lambda samples, path=path: self._add_sound(
+                    path, samples, moment, sound_track))
+
+    def _add_sound(self, path: str, samples, moment: float, track: int) -> None:
+        full = len(samples) / mixer.RATE
+        room = max(timeline.length(self.segments) - moment, tracks.MIN_LENGTH)
+        self._place(tracks.Layer("sound", moment, min(full, room), track, path=path, full=full))
+        self.status.setText(f"Добавлено: {Path(path).name}")
+
+    def _read_sound(self, path: str, then=None) -> None:
+        """Звук файла читается в фоне один раз; потом then получает отсчёты."""
+        samples = self.preview.sounds.get(path)
+        if samples is not None:
+            if then:
+                then(samples)
+            return
+        if path in self._sound_tasks:
+            if then:
+                self._sound_tasks[path][1].append(then)
+            return
+        ffmpeg = self._ffmpeg()
+        if not ffmpeg:
+            return
+        cancel, waiting = self._closing, [then] if then else []
+
+        def job():
+            try:
+                return mixer.decode(ffmpeg, path, cancel)
+            except Cancelled:
+                return None
+
+        def done(result):
+            self._sound_tasks.pop(path, None)
+            if result is None or cancel.is_set():
+                return
+            self.preview.sounds[path] = result
+            for action in waiting:
+                action(result)
+
+        def failed(text):
+            self._sound_tasks.pop(path, None)
+            if not cancel.is_set():
+                self.status.setText(f"Звук не добавлен: {text}")
+
+        self.status.setText(f"Читаю звук: {Path(path).name}…")
+        self._sound_tasks[path] = (None, waiting)
+        self._sound_tasks[path] = (run_in_background(job, done, failed), waiting)
+
+    def add_text(self) -> None:
+        """T: надпись с того места, где стоит указатель."""
+        total = timeline.length(self.segments)
+        moment = min(self.timeline.playhead, max(total - 1.0, 0.0))
+        self._place(tracks.Layer("text", moment, max(min(TEXT_SECONDS, total - moment), 1.0),
+                                 text="Текст", y=0.3, size=1.0))
+        self.layer_panel.text.setFocus()
+        self.layer_panel.text.selectAll()
 
     # --- молчание
 
     def _toggle_silence(self, on: bool) -> None:
         if not on:
-            segments, removed = self.history.state
+            segments, removed = self.history.state[:2]
             self._edit(timeline.restore(segments, removed), ())
         elif self._voice is None:
             self._listen()
@@ -567,7 +1115,7 @@ class StudioEditor(QWidget):
 
     def _cut_silence(self) -> None:
         low, heard = self._voice
-        segments, removed = self.history.state
+        segments, removed = self.history.state[:2]
         full = timeline.restore(segments, removed)  # при смене длины паузы считаем заново
         quiet = silence.silences(heard, low, self.pause_box.value()) if heard else []
         kept, cut = timeline.subtract(full, quiet)
@@ -585,12 +1133,26 @@ class StudioEditor(QWidget):
     # --- кадр
 
     def _dragged(self, part: str, dx: float, dy: float) -> None:
+        if part.startswith("layer:"):
+            number = int(part[6:])
+            if 0 <= number < len(self.layers):
+                layer = self.layers[number]
+                layer = replace(layer, x=layer.x + dx / WIDTH, y=layer.y + dy / HEIGHT).normalized()
+                self._edit_layers(
+                    self.layers[:number] + (layer,) + self.layers[number + 1:], f"move:{number}")
+            return
         source = self.preview.source
         if source is not None:
             self._set_preset(studio_drag.drag(
                 self.controls.preset, part, dx, dy, (source.width(), source.height())))
 
     def _zoomed(self, part: str, steps: float) -> None:
+        if part.startswith("layer:"):
+            number = int(part[6:])
+            if 0 <= number < len(self.layers):
+                self.select_layer(number)
+                self._layer_edited("size", self.layers[number].size * 1.06 ** steps)
+            return
         self._set_preset(studio_drag.zoom(self.controls.preset, part, steps))
 
     def _set_preset(self, preset: Preset) -> None:
@@ -599,24 +1161,27 @@ class StudioEditor(QWidget):
         self._project_timer.start()
 
     def _apply_banner(self, *_) -> None:
-        current = self.settings.current
+        current, extras = self.settings.current, self.extras
+        self._banner_applied = (extras.banner, extras.banner_moment, extras.banner_seconds)
         self.preview.player.banner_volume = current.banner_volume / 100
         self.preview.set_banner(
-            current.banner_path if self.banner_box.isChecked() else "",
+            current.banner_path if extras.banner else "",
             Placement(current.banner_width / 100, current.banner_height / 100,
                       current.banner_x / 100, current.banner_y / 100),
-            current.banner_moment / 100,
-            keying_from_settings(current), float(current.banner_still_seconds),
+            extras.banner_moment,
+            keying_from_settings(current), extras.banner_seconds,
         )
 
     # --- проект и сохранение клипа
 
     def project(self) -> dict:
-        segments, removed = self.history.state
+        segments, removed, layers, extras = self.history.state
         return {
             "source": self.clip["source_path"], "base": list(self._base()),
             "segments": segments, "removed": removed, "preset": asdict(self.controls.preset),
-            "banner": self.banner_box.isChecked(), "pause": self.pause_box.value(),
+            "layers": tracks.to_dicts(layers), "main_muted": self.main_muted,
+            "banner": extras.banner, "pause": self.pause_box.value(),
+            "banner_moment": extras.banner_moment, "banner_seconds": extras.banner_seconds,
         }
 
     def save_project(self, clip_id: int | None = None) -> None:
@@ -643,21 +1208,30 @@ class StudioEditor(QWidget):
             return
         self.preview.stop()
         self.clip = clip
-        preset, segments = self.controls.preset, self.segments
-        with_banner = self.banner_box.isChecked()
+        if self._sound_tasks:
+            self.status.setText("Подождите: ещё читается звук дорожки.")
+            return
+        preset, segments, layers = self.controls.preset, self.segments, self.layers
+        extras = self.extras
+        with_banner = extras.banner
         original = Path(clip["file_path"])
         rendered = original.with_name(f"{original.stem}.edit-{time.time_ns()}.mp4")
         source, slots, cancel = Path(clip["source_path"]), self.render_slots, self._cancel
+        mute_main = self.main_muted
         cancel.clear()
 
         def job():
             info = probe(ffprobe, source)
-            banner = banner_from_settings(current, ffprobe) if with_banner else None
+            banner = None
+            if with_banner:
+                banner = replace(banner_from_settings(current, ffprobe),
+                                 moment=extras.banner_moment, still_seconds=extras.banner_seconds)
             try:
                 with slots:  # клипы с эфира и редактор кодируют по очереди
                     export_clip(ffmpeg, ffprobe, info, segments[0][0], timeline.length(segments),
                                 rendered, preset, current.encoder, cancel, banner=banner,
-                                segments=segments, low_priority=True)
+                                segments=segments, low_priority=True, layers=layers,
+                                mute_main=mute_main)
             except Cancelled:
                 return None
             duration = probe(ffprobe, rendered).duration
@@ -731,6 +1305,22 @@ class StudioEditor(QWidget):
         self._task = None
         self.close()
 
+    def _fit(self) -> None:
+        screen = self.screen().availableGeometry().height()
+        self.timeline.set_compact(min(screen, self.height()) < TALL)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit()
+
+    def showEvent(self, event) -> None:
+        self._fit()  # до показа: иначе окно встанет выше экрана
+        super().showEvent(event)
+
+    def moveEvent(self, event) -> None:  # переехали на другой монитор
+        super().moveEvent(event)
+        self._fit()
+
     def closeEvent(self, event) -> None:
         if self._task:  # крестик не прерывает запись на середине
             self.status.setText("Дождитесь конца сохранения.")
@@ -741,7 +1331,8 @@ class StudioEditor(QWidget):
         if self.isVisible():
             self._remember_place()
         self._closing.set()
+        QApplication.instance().removeEventFilter(self)
         self.preview.save_volume()
-        self.preview.stop()
+        self.preview.release()
         self.closed.emit(self.clip_id)
         super().closeEvent(event)
