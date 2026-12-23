@@ -212,6 +212,20 @@ QLabel#badge[level="failed"] {{ background: #a33340; color: #ffffff; }}
 """
 
 
+def phone_css() -> str:
+    """Цвета страницы для телефона: две темы, те же, что «Классическая» и «Черно-белая»."""
+    blocks = []
+    for selector, name in ((":root", "classic"), (':root[data-theme="mono"]', "mono")):
+        t = THEMES[name]
+        values = "".join(f"--{key.replace('_', '-')}: {value}; "
+                         for key, value in vars(t).items() if key != "title")
+        blocks.append(f"{selector} {{ {values}}}")
+    marks = {"yes": "#1f7a49", "no": "#a33340", "high": "#1f7a49", "normal": "#e0a526",
+             "low": "#5d6068"}
+    blocks.append(":root { " + "".join(f"--{k}: {v}; " for k, v in marks.items()) + "}")
+    return "\n".join(blocks)
+
+
 def palette(theme: Theme) -> QPalette:
     t = theme
     result = QPalette()

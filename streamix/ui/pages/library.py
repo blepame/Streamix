@@ -52,6 +52,7 @@ class LibraryPage(Page):
         self.settings = settings
         self._task = None
         self._uploading = False  # файл передаётся в TikTok: закрытие это прервёт
+        self.tiktok_message = ""  # чем закончилась или на чём сейчас отправка; видно и на телефоне
         self._tracking = None    # фоновая проверка черновиков
         self.editors: dict[int, StudioEditor] = {}  # открытые окна нового редактора
         self.render_slots = None  # общая с эфирами очередь кодирования
@@ -450,6 +451,7 @@ class LibraryPage(Page):
         self._uploading = True
         self.tiktok_button.setEnabled(False)
         self.status.setText("Готовлю видео без пресета…" if video is None else "Отправляю в TikTok…")
+        self.tiktok_message = self.status.text()
         self.progress.setRange(0, 0 if video is None else 100)
         self.progress.setValue(0)
         self.progress.show()
@@ -507,6 +509,7 @@ class LibraryPage(Page):
             self._uploading = False  # дальше закрытие ничего не теряет: проверим после запуска
             self.progress.setRange(0, 0)
             self.status.setText("TikTok обрабатывает видео…")
+            self.tiktok_message = self.status.text()
         else:
             self.progress.setRange(0, 100)  # после вырезки без пресета полоса из ожидания становится шкалой
             self.progress.setValue(percent)
@@ -517,6 +520,7 @@ class LibraryPage(Page):
         self.tiktok_button.setEnabled(True)
         self.progress.hide()
         self.status.setText(message)
+        self.tiktok_message = message
         self._show_tiktok_waiting()
 
     def save_report(self) -> None:

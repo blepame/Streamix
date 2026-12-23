@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru" data-theme="classic">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- theme.css и app.css кладёт сюда сборка: вид тот же, что у страницы с компьютера -->
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  body { min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 12px; padding: 24px; text-align: center; }
+  body > * { width: 100%; max-width: 300px; animation: rise .35s ease both; }
+  h2 { flex: none; }
+  input[type="text"] { text-align: center; }
+  .spinner { width: 28px; height: 28px; border-radius: 3px; border: 3px solid var(--border);
+    border-top-color: var(--accent); animation: turn 1s cubic-bezier(.6, .2, .4, .8) infinite; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="spinner" id="spinner" hidden></div>
+<h2 id="title">Ищу компьютер…</h2>
+<p class="muted" id="hint">Запустите Streamix на компьютере и проверьте, что телефон в той же сети Wi-Fi. Приложение подключится само.</p>
+<button class="primary" id="retry">Искать снова</button>
+<input type="text" id="address" placeholder="Адрес, например 192.168.1.5:8765" inputmode="url">
+<button id="open">Открыть по адресу</button>
+<script>
+  const [state, theme] = location.hash.slice(1).split("/");
+  const $ = id => document.getElementById(id);
+  document.documentElement.dataset.theme = theme || "classic";
+  const searching = state === "searching";
+  $("spinner").hidden = !searching;
+  $("title").textContent = searching ? "Ищу компьютер…" : "Компьютер не найден";
+  for (const id of ["retry", "address", "open"]) $(id).hidden = searching;
+  $("retry").onclick = () => { location.href = "streamix://retry"; };
+  $("open").onclick = () => {
+    const typed = $("address").value.trim();
+    if (typed) location.href = "streamix://open/" + encodeURIComponent(typed);
+  };
+</script>
+</body>
+</html>

@@ -1,0 +1,181 @@
+/* Цвета приходят из theme.css, его программа собирает из своих тем. */
+* { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+body { background: var(--window); color: var(--text); user-select: none; -webkit-user-select: none;
+  font: 15px/1.35 Bahnschrift, system-ui, -apple-system, Roboto, sans-serif;
+  padding: 0 env(safe-area-inset-right) 120px env(safe-area-inset-left); }
+h1 { font-size: 22px; font-weight: 600; flex: 1; letter-spacing: .2px; }
+h2 { font-size: 16px; font-weight: 600; flex: 1; overflow-wrap: anywhere; }
+.muted { color: var(--muted); }
+.row { display: flex; gap: 8px; align-items: center; }
+.row.grow > * { flex: 1; }
+svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+
+/* Кнопки и поля — свои, без вида по умолчанию. */
+button, input { -webkit-appearance: none; appearance: none; font: inherit; color: var(--text);
+  border: 0; border-radius: 3px; outline: none; min-height: 40px; }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  background: transparent; box-shadow: inset 0 0 0 1px var(--border); padding: 6px 12px;
+  white-space: nowrap; transition: transform .12s ease, background-color .18s ease,
+  color .18s ease, opacity .18s ease; }
+button:active { transform: scale(.96); background: var(--button); }
+button.icon { width: 40px; padding: 0; }
+button.primary, button.on { background: var(--accent); color: var(--on-accent); box-shadow: none; }
+button.yes { background: var(--yes); color: #fff; box-shadow: none; }
+button.no { background: var(--no); color: #fff; box-shadow: none; }
+button.danger { color: var(--no); }
+button:disabled { opacity: .35; }
+input[type="search"], input[type="text"], #code { background: var(--field); padding: 6px 12px;
+  min-width: 0; box-shadow: inset 0 0 0 1px var(--border); user-select: text;
+  -webkit-user-select: text; transition: box-shadow .18s ease; }
+input[type="search"]:focus, input[type="text"]:focus, #code:focus {
+  box-shadow: inset 0 0 0 1px var(--accent); }
+input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
+
+#pair { display: flex; flex-direction: column; align-items: center; gap: 14px;
+  padding: 48px 24px; text-align: center; animation: rise .35s ease both; }
+#pair h1 { flex: none; }
+#pair form { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 280px; }
+#code { text-align: center; font-size: 24px; letter-spacing: 4px; }
+#code::placeholder { font-size: 15px; letter-spacing: 0; }
+
+header { position: sticky; top: 0; z-index: 2; background: var(--window); display: flex;
+  flex-direction: column; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); }
+#search { width: 100%; }
+/* Сортировка: переключатель из четырёх частей вместо выпадающего списка. */
+#sort { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; padding: 2px;
+  background: var(--field); border-radius: 3px; box-shadow: inset 0 0 0 1px var(--border); }
+#sort button { min-height: 32px; padding: 0 2px; box-shadow: none; font-size: 13px;
+  color: var(--muted); }
+#sort button.on { color: var(--on-accent); }
+#empty { padding: 24px 12px; text-align: center; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px;
+  padding: 12px; }
+#more { display: flex; margin: 0 auto 12px; }
+
+.card { background: var(--surface); border-radius: 4px; overflow: hidden; display: flex;
+  flex-direction: column; min-width: 0; box-shadow: 0 0 0 1px var(--border);
+  transition: transform .15s ease, box-shadow .15s ease; }
+.card:active { transform: scale(.98); }
+.card.chosen { box-shadow: 0 0 0 2px var(--accent); }
+.card.new { animation: rise .32s ease both; }
+.picture { position: relative; }
+.thumb { display: block; aspect-ratio: 9 / 16; width: 100%; background: var(--field);
+  object-fit: cover; }
+.badge { position: absolute; left: 6px; bottom: 6px; padding: 1px 7px; border-radius: 2px;
+  font-weight: 600; font-size: 12px; color: #fff; }
+.badge.high { background: var(--high); }
+.badge.normal { background: var(--normal); color: #171717; }
+.badge.low { background: var(--low); }
+.tick { position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border-radius: 3px;
+  display: flex; align-items: center; justify-content: center; background: var(--accent);
+  color: var(--on-accent); animation: pop .18s ease both; }
+.about { display: flex; flex-direction: column; gap: 2px; padding: 8px; }
+.about .row { margin-top: 6px; gap: 6px; }
+.about .row button { min-height: 34px; padding: 0 6px; }
+.line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.small { font-size: 12px; }
+
+#bar, #status { position: fixed; left: 0; right: 0; background: var(--sidebar);
+  border-top: 1px solid var(--border); padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  animation: up .24s ease both; }
+#bar { bottom: 0; display: flex; gap: 6px; align-items: center; z-index: 3; }
+#bar span { flex: 1; color: var(--muted); }
+#status { bottom: 0; z-index: 6; display: flex; flex-direction: column; gap: 6px; }
+#bar:not([hidden]) ~ #status { bottom: 61px; }
+progress { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border: 0;
+  border-radius: 2px; overflow: hidden; background: var(--border); }
+progress::-webkit-progress-bar { background: var(--border); }
+progress::-webkit-progress-value { background: var(--accent); transition: width .4s ease; }
+
+html.locked, html.locked body { overflow: hidden; overscroll-behavior: none; }
+.sheet { overscroll-behavior: contain; }
+.sheet { position: fixed; inset: 0; z-index: 4; background: var(--window); display: flex;
+  flex-direction: column; gap: 10px; padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
+  overflow-y: auto; animation: rise .26s ease both; }
+
+/* Свайп вбок листает клипы, поэтому горизонтальный жест браузеру не отдаётся. */
+#player { touch-action: pan-y; }
+#stage.from-right video { animation: from-right .2s ease; }
+#stage.from-left video { animation: from-left .2s ease; }
+
+/* Свой плеер: касание — пуск и пауза, снизу полоса перемотки. */
+#stage { position: relative; flex: 1; min-height: 240px; background: #000; border-radius: 4px;
+  overflow: hidden; }
+video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+#big-play { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px;
+  margin: -28px 0 0 -28px; border-radius: 4px; background: rgba(0, 0, 0, .55); color: #fff;
+  display: flex; align-items: center; justify-content: center; pointer-events: none;
+  transition: opacity .2s ease, transform .2s ease; }
+#big-play svg { width: 26px; height: 26px; fill: currentColor; }
+#stage.playing #big-play { opacity: 0; transform: scale(1.25); }
+#time { font-size: 12px; min-width: 74px; text-align: right; font-variant-numeric: tabular-nums; }
+input[type="range"] { flex: 1; width: 100%; min-height: 28px; background: transparent; }
+input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background:
+  linear-gradient(to right, var(--accent) var(--done, 0%), var(--border) var(--done, 0%)); }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 18px;
+  margin-top: -7px; border-radius: 2px; background: var(--text); }
+
+/* Редактор: кадр сверху всегда на виду, настройки прокручиваются под ним. */
+#editor { overflow: hidden; gap: 8px; }
+#edit-screen { height: 40vh; flex: none; display: flex; justify-content: center;
+  background: var(--field); border-radius: 4px; }
+#edit-frame { height: 100%; aspect-ratio: 9 / 16; object-fit: contain; }
+#edit-frame:not([src]) { visibility: hidden; }
+#edit-clock { min-width: 74px; text-align: right; font-variant-numeric: tabular-nums; }
+#edit-controls { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column;
+  gap: 8px; padding: 1px 8px 1px 1px; }
+#edit-controls > * { flex: none; }
+#edit-tabs { grid-template-columns: repeat(5, 1fr); flex: none; }
+#edit-tabs button { padding: 0 2px; font-size: 13px; }
+.track { flex: 1; min-width: 0; display: flex; align-items: center; min-height: 40px;
+  touch-action: pan-y; }
+.track input[type="range"] { pointer-events: none; }
+button.nudge { width: 36px; padding: 0; font-size: 18px; color: var(--muted); }
+#edit-controls input[type="text"] { width: 100%; }
+.grow-name { flex: 1; text-align: left; }
+.segmented { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px; padding: 2px;
+  background: var(--field); border-radius: 3px; box-shadow: inset 0 0 0 1px var(--border); }
+.segmented button { min-height: 34px; box-shadow: none; color: var(--muted); }
+.segmented button.on { color: var(--on-accent); }
+.toggle { justify-content: flex-start; }
+.switch { width: 34px; height: 18px; border-radius: 3px; background: var(--border);
+  position: relative; transition: background-color .18s ease; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+  border-radius: 2px; background: var(--window); transition: transform .18s ease; }
+.on-switch .switch { background: var(--accent); }
+.on-switch .switch::after { transform: translateX(16px); }
+
+#ask { position: fixed; inset: 0; z-index: 5; background: rgba(0, 0, 0, .65); display: flex;
+  align-items: flex-end; justify-content: center; animation: fade .2s ease both; }
+#ask-form { width: 100%; max-width: 520px; max-height: 90vh; overflow-y: auto;
+  background: var(--window); border-top: 1px solid var(--border); border-radius: 6px 6px 0 0;
+  display: flex; flex-direction: column; gap: 12px; animation: up .26s ease both;
+  padding: 16px 12px calc(16px + env(safe-area-inset-bottom)); }
+#ask-body { display: flex; flex-direction: column; gap: 6px; }
+#ask-body label { display: flex; gap: 10px; align-items: center; min-height: 36px;
+  padding: 0 10px; border-radius: 3px; box-shadow: inset 0 0 0 1px var(--border);
+  transition: box-shadow .15s ease; }
+#ask-body label:has(:checked) { box-shadow: inset 0 0 0 1px var(--accent); }
+#ask-body input[type="checkbox"], #ask-body input[type="radio"] { width: 16px; height: 16px;
+  min-height: 0; border-radius: 2px; box-shadow: inset 0 0 0 1px var(--muted);
+  transition: background-color .15s ease; }
+#ask-body input[type="radio"], #ask-body input[type="radio"]:checked::after { border-radius: 8px; }
+#ask-body input:checked { background: var(--accent); box-shadow: none; }
+#ask-body input:checked::after { content: ""; display: block; width: 5px; height: 9px;
+  margin: 2px 0 0 5.5px; border: solid var(--on-accent); border-width: 0 2px 2px 0;
+  transform: rotate(45deg); }
+#ask-body input[type="radio"]:checked::after { width: 6px; height: 6px; margin: 5px 0 0 5px;
+  border: 0; background: var(--on-accent); transform: none; }
+#ask-body input[type="text"] { width: 100%; }
+
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+@keyframes up { from { transform: translateY(100%); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes from-right { from { opacity: 0; transform: translateX(40px); } }
+@keyframes from-left { from { opacity: 0; transform: translateX(-40px); } }
+@keyframes pop { from { opacity: 0; transform: scale(.5); } }
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
