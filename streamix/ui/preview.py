@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -186,21 +187,29 @@ class Screen(QWidget):
     def sizeHint(self) -> QSize:
         return self._hint if self.aspect else super().sizeHint()
 
+    def margin_color(self):
+        """Чем закрыты поля вокруг кадра других пропорций."""
+        return Qt.GlobalColor.black
+
     def show_image(self, image: QImage) -> None:
         self.image = image
         self.update()
+
+    def target(self) -> QRect:
+        """Где внутри виджета лежит кадр."""
+        if not self.aspect:
+            return self.rect()
+        width = min(self.width(), round(self.height() * self.aspect))
+        height = round(width / self.aspect)
+        return QRect((self.width() - width) // 2, (self.height() - height) // 2, width, height)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.image is not None:
-            target = self.rect()
+            target = self.target()
             if self.aspect:  # вписываем с чёрными полями, а не растягиваем
-                width = min(target.width(), round(target.height() * self.aspect))
-                height = round(width / self.aspect)
-                target = QRect((target.width() - width) // 2, (target.height() - height) // 2,
-                               width, height)
-                painter.fillRect(self.rect(), Qt.GlobalColor.black)
+                painter.fillRect(self.rect(), self.margin_color())
             painter.drawImage(target, self.image)
 
 
@@ -245,6 +254,63 @@ def follow_clicks(slider: QSlider, seek) -> None:
     slider.actionTriggered.connect(acted)
 
 
+class Warm:
+    """Заранее запущенные чтения куска: проигрывание начинается без ожидания FFmpeg."""
+
+    def __init__(self, ffmpeg: str, info: MediaInfo, piece: tuple, width: int, open_audio,
+                 cache=None):
+        self.cache = cache
+        self.open_audio = open_audio
+        self.output = None  # устройство звука тоже открывается заранее
+        self.key = (str(info.path), piece, width)
+        self.cancel = threading.Event()  # потом он же становится меткой запуска
+        self.sounds: list = []
+        self._result = None
+        self._thread = threading.Thread(
+            target=self._open, args=(ffmpeg, info, piece, width), daemon=True)
+        self._thread.start()
+
+    def _open(self, ffmpeg, info, piece, width) -> None:
+        begin, length = piece
+        try:
+            self.output = self.open_audio()
+        except AudioError:
+            pass  # проигрывание попробует ещё раз и скажет, что звука нет
+        try:
+            ready = self.cache.piece(begin, length, info.has_audio) if self.cache else None
+            if ready:
+                self.sounds.extend(ready)
+                self._result = ready
+                return
+            video = preview.frames(ffmpeg, info, begin, length, width, self.cancel)
+            self.sounds.append(video)
+            audio = iter(())
+            if info.has_audio:
+                audio = preview.audio_chunks(ffmpeg, info, begin, length, RATE, self.cancel)
+                self.sounds.append(audio)
+            frame, chunk = next(video, None), next(audio, None)
+            self._result = (chain([frame] if frame else [], video),
+                            chain([chunk] if chunk else [], audio))
+        except Exception as error:  # поднимется в потоке проигрывания
+            self._result = error
+
+    def take(self):
+        """(картинка, звук) куска; ждёт, если запуск ещё идёт."""
+        self._thread.join()
+        if isinstance(self._result, BaseException):
+            raise self._result
+        return self._result
+
+    def discard(self) -> None:
+        self.cancel.set()
+        self._thread.join(timeout=10)
+        for chunks in self.sounds:
+            getattr(chunks, "close", lambda: None)()
+        if self.output is not None:
+            self.output.close()
+            self.output = None
+
+
 class Player(QObject):
     """Проигрывает образец в своём потоке по кругу: клип, пауза с баннером, продолжение.
 
@@ -265,15 +331,45 @@ class Player(QObject):
         self.sample_seconds = SAMPLE_SECONDS
         self.restart_from = None  # (начало, длительность) со второго круга, иначе как первый
         self.width = MAIN_WIDTH
+        self.pieces = None        # [(начало, длительность)] подряд один раз, вместо одного отрезка
+        self.mix = None           # (секунда клипа, порция звука) -> порция с дорожками, для pieces
+        self.mix_start = 0.0      # с какой секунды клипа начинаются pieces
         self.cancel = None
         self._thread = None
+        self._warm: Warm | None = None
+        self.cache = None  # FrameCache: кадры и звук в памяти, тогда FFmpeg не нужен
+        self._paused = threading.Event()
+
+    def warm(self, ffmpeg: str, info: MediaInfo, piece: tuple) -> None:
+        """Готовит запуск с этого куска заранее."""
+        if self._warm and self._warm.key == (str(info.path), piece, self.width):
+            return
+        self.cool()
+        self._warm = Warm(ffmpeg, info, piece, self.width, self.open_audio, self.cache)
+
+    def cool(self) -> None:
+        if self._warm:
+            self._warm.discard()
+            self._warm = None
+
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
 
     def start(self, ffmpeg: str, info: MediaInfo | None, begin: float,
               banner: Banner | None, moment: float) -> None:
         self.stop()
-        self.cancel = threading.Event()
+        warm, self._warm = self._warm, None
+        if warm and not (self.pieces and info
+                         and warm.key == (str(info.path), self.pieces[0], self.width)):
+            warm.discard()
+            warm = None
+        self.cancel = warm.cancel if warm else threading.Event()
         self._thread = threading.Thread(
-            target=self._run, args=(self.cancel, ffmpeg, info, begin, banner, moment), daemon=True
+            target=self._run, args=(self.cancel, ffmpeg, info, begin, banner, moment, warm),
+            daemon=True,
         )
         self._thread.start()
 
@@ -282,15 +378,20 @@ class Player(QObject):
             self.cancel.set()
             self._thread.join(timeout=10)
         self.cancel = self._thread = None
+        self._paused.clear()
 
-    def _run(self, cancel, ffmpeg, info, begin, banner, moment) -> None:
+    def _run(self, cancel, ffmpeg, info, begin, banner, moment, warm=None) -> None:
         silence = bytes(RATE // preview.FPS * 4)
         due = time.monotonic()
         waiting: deque = deque()  # кадры ждут, пока дойдёт очередь их звука
         sounds: list = []
         seconds, restart_from = self.sample_seconds, self.restart_from
+        ready = None
+        if warm:
+            warm._thread.join()
+            ready, warm.output = warm.output, None
         try:
-            output = self.open_audio()
+            output = ready or self.open_audio()
         except AudioError as error:
             output = None
             self.warning.emit(cancel, str(error))
@@ -304,6 +405,15 @@ class Player(QObject):
 
         def show(main, advert, sound: bytes, volume: float) -> None:
             nonlocal due, output
+            if self._paused.is_set():
+                if output is not None:
+                    getattr(output, "pause", lambda: None)()
+                while self._paused.is_set():
+                    if cancel.wait(0.01):
+                        raise Cancelled()
+                if output is not None:
+                    getattr(output, "resume", lambda: None)()
+                due = time.monotonic()
             if output is not None:
                 try:
                     output.write(scale_volume(sound, volume), cancel, AUDIO_DEPTH)
@@ -330,7 +440,68 @@ class Player(QObject):
                                              BANNER_WIDTH, cancel, banner):
                     show(still, advert, next(audio, silence), self.volume * self.banner_volume)
 
+        def open_piece(piece):
+            """Запущенные чтения картинки и звука куска: первые порции уже получены."""
+            begin, length = piece
+            ready = self.cache.piece(begin, length, info.has_audio) if self.cache else None
+            if ready:
+                sounds.extend(ready)
+                video, audio = ready
+                return video, audio if output is not None else iter(())
+            video = preview.frames(ffmpeg, info, begin, length, self.width, cancel)
+            sounds.append(video)
+            audio = track(info, begin, length)
+            frame, chunk = next(video, None), next(audio, None)
+            return (chain([frame] if frame else [], video),
+                    chain([chunk] if chunk else [], audio))
+
+        def play_pieces(pieces) -> None:
+            total = sum(length for _begin, length in pieces)
+            cut = max(round(total * moment * preview.FPS), 1)
+            if warm:
+                sounds.extend(warm.sounds)
+                video, audio = warm.take()
+                opened = (video, audio if output is not None else iter(()))
+            else:
+                opened = open_piece(pieces[0])
+            shown = 0
+            for number in range(len(pieces)):
+                video, audio = opened
+                ahead: list = []
+                worker = None
+                if number + 1 < len(pieces):  # следующий кусок запускается заранее: без паузы
+                    def prepare(piece=pieces[number + 1], result=ahead):
+                        try:
+                            result.append(open_piece(piece))
+                        except Exception as error:  # поднимется в основном потоке
+                            result.append(error)
+
+                    worker = threading.Thread(target=prepare, daemon=True)
+                    worker.start()
+                try:
+                    for main in video:
+                        sound = next(audio, silence)
+                        if self.mix and output is not None:
+                            sound = self.mix(self.mix_start + shown / preview.FPS, sound)
+                        show(main, None, sound, self.volume)
+                        shown += 1
+                        if shown == cut:
+                            play_banner(main)
+                finally:
+                    if worker:
+                        worker.join()
+                if worker:
+                    opened = ahead[0]
+                    if isinstance(opened, BaseException):
+                        raise opened
+            while waiting and not cancel.wait(1 / preview.FPS):
+                self.frame.emit(cancel, *waiting.popleft())
+            self.finished.emit(cancel)
+
         try:
+            if self.pieces:
+                play_pieces(list(self.pieces))
+                return
             while not cancel.is_set():
                 if info is None:  # видео не выбрано: показываем только баннер
                     if not banner:
@@ -349,7 +520,7 @@ class Player(QObject):
                 if not shown:
                     raise RuntimeError("В этом месте нет кадров, передвиньте ползунок времени.")
                 for chunks in sounds:
-                    chunks.close()
+                    getattr(chunks, "close", lambda: None)()
                 sounds.clear()
                 if not self.loop:
                     while waiting and not cancel.wait(1 / preview.FPS):
@@ -365,7 +536,7 @@ class Player(QObject):
             self.failed.emit(cancel, str(error))
         finally:
             for chunks in sounds:
-                chunks.close()
+                getattr(chunks, "close", lambda: None)()
             if output is not None:
                 output.close()
 
@@ -430,8 +601,9 @@ class Preview(QWidget):
         layout.addLayout(row)
         self.screen = Screen()
         layout.addWidget(self.screen)
-        sound = QHBoxLayout()
-        sound.addWidget(label("Громкость предпросмотра"))
+        sound = self.sound_row = QHBoxLayout()
+        self.volume_label = label("Громкость предпросмотра")
+        sound.addWidget(self.volume_label)
         self.volume = SeekSlider(Qt.Orientation.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(settings.current.preview_volume)
@@ -549,6 +721,10 @@ class Preview(QWidget):
         self.message.setText("Открываю баннер…")
         self._in_background(job, done, failed)
 
+    def overlays(self) -> list:
+        """Картинки и надписи поверх кадра: есть только у редактора с дорожками."""
+        return []
+
     def redraw(self) -> None:
         preset = self.preset
         if preset.mode == "smart":
@@ -560,7 +736,7 @@ class Preview(QWidget):
             source, banner = self.source, self.banner_image
         if source is None:  # видео не выбрано: настройки видны на образце кадра
             source = placeholder()
-        self.canvas = compose(source, preset, banner, self.placement)
+        self.canvas = compose(source, preset, banner, self.placement, self.overlays())
         self.screen.show_image(self.canvas)
 
     # --- исходное видео
@@ -722,7 +898,10 @@ class Preview(QWidget):
     def _on_frame(self, run, main, advert) -> None:
         if run is not self.player.cancel:  # кадр от уже остановленного запуска
             return
-        self._playing_frame = image_from_rgb(*main) if main else None
+        if isinstance(main, QImage):  # кадр из памяти уже картинка
+            self._playing_frame = main
+        else:
+            self._playing_frame = image_from_rgb(*main) if main else None
         self._playing_banner = image_from_rgb(*advert) if advert else None
         if main and not advert:  # во время баннера клип стоит
             self._move_slider()

@@ -41,7 +41,8 @@ class RecordingsDialog(QDialog):
         layout.addWidget(self.summary)
         layout.addWidget(label(
             "Файлы переместятся в корзину: место освободится после её очистки. "
-            "Твои ответы «Да / Нет» сохранятся для обучения.", "muted"
+            "Твои ответы «Да / Нет» сохранятся для обучения. Без исходника монтаж клипа "
+            "в редакторе продолжить нельзя.", "muted"
         ))
         buttons = QDialogButtonBox()
         self.confirm = buttons.addButton(

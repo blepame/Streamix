@@ -6,11 +6,13 @@ import logging
 import os
 import sqlite3
 import tempfile
+import time
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QFile, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox,
     QProgressBar, QPushButton, QTreeWidget, QTreeWidgetItem,
@@ -30,9 +32,11 @@ from streamix.report import build_report
 from streamix.sources import tiktok
 from streamix.ui import workers
 from streamix.ui.editor import ClipEditor, unavailable_reason
+from streamix.ui.feedback import ReasonsDialog
 from streamix.detection.calibration import REASONS, brief, describe
 from streamix.ui.clip_grid import ID_ROLE, PATH_ROLE, ClipGrid
 from streamix.ui.pages.common import EmptyHint, Page, label
+from streamix.ui.studio import StudioEditor
 from streamix.ui.tiktok_panel import run_in_background
 from streamix.ui.viewer import ClipViewer
 
@@ -47,6 +51,10 @@ class LibraryPage(Page):
         self.presets = presets
         self.settings = settings
         self._task = None
+        self._uploading = False  # файл передаётся в TikTok: закрытие это прервёт
+        self._tracking = None    # фоновая проверка черновиков
+        self.editors: dict[int, StudioEditor] = {}  # открытые окна нового редактора
+        self.render_slots = None  # общая с эфирами очередь кодирования
         # Несколько клипов подряд объединяются в одно обновление.
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -108,6 +116,10 @@ class LibraryPage(Page):
             button.clicked.connect(handler)
             buttons.addWidget(button)
         buttons.addStretch()
+        self.grid.itemSelectionChanged.connect(self._selection_changed)
+        remove = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.grid)
+        remove.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        remove.activated.connect(self.delete)
         self.body.addLayout(buttons)
         extra = QHBoxLayout()
         self.banner_button = QPushButton("Копия выбранного клипа с баннером")
@@ -117,6 +129,18 @@ class LibraryPage(Page):
         self.tiktok_button.setToolTip("Отправить выбранный клип в черновики TikTok")
         self.tiktok_button.clicked.connect(self.send_to_tiktok)
         extra.addWidget(self.tiktok_button)
+        # Появляются, когда выбрано несколько клипов (Ctrl, Shift или Ctrl+A).
+        self.many = label("", "muted")
+        self.many.setWordWrap(False)
+        self.many_yes, self.many_no = QPushButton("Да всем"), QPushButton("Нет всем…")
+        self.many_yes.clicked.connect(lambda: self.rate_selected(True))
+        self.many_no.clicked.connect(lambda: self.rate_selected(False))
+        for widget in (self.many, self.many_yes, self.many_no):
+            widget.hide()
+            extra.addWidget(widget)
+        self.tiktok_info = label("", "muted")
+        self.tiktok_info.setToolTip("Отправленные клипы, черновик которых в TikTok ещё не появился.")
+        extra.addWidget(self.tiktok_info, 1)
         extra.addStretch()
         report_button = QPushButton("Отчёт для разработчика…")
         report_button.setToolTip(
@@ -137,10 +161,24 @@ class LibraryPage(Page):
         self._clips: list = []
         self._hidden = 0  # скрыто фильтром порога
         self._described = ("", "")  # по каким ответам и какой получился текст про обучение
+        # Черновик может идти часами, в том числе после перезапуска программы.
+        self._track_timer = QTimer(self)
+        self._track_timer.setInterval(60_000)
+        self._track_timer.timeout.connect(self._check_tiktok)
+        self._track_timer.start()
+        QTimer.singleShot(3000, self._check_tiktok)
 
     @property
     def busy(self) -> bool:
-        return self._task is not None
+        return self._task is not None or self.rendering
+
+    @property
+    def rendering(self) -> bool:
+        return any(editor.rendering for editor in self.editors.values())
+
+    @property
+    def uploading(self) -> bool:
+        return self._uploading
 
     def _summary(self) -> None:
         answers = self.database.answers()
@@ -185,9 +223,11 @@ class LibraryPage(Page):
             self._refresh_timer.start()
 
     def _refresh_when_free(self) -> None:
-        # Открытое окно (причины «Нет», редактор, просмотр) принадлежит строке таблицы
-        # или ссылается на неё: перестраивать список под ним нельзя.
-        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
+        # Окно причин «Нет» и редактор ссылаются на карточку: перестраивать список под ними
+        # нельзя. Просмотру список не нужен, и обновлять лучше под ним: иначе после закрытия
+        # карточки сдвигаются прямо под мышью.
+        modal = QApplication.activeModalWidget()
+        if (modal and not isinstance(modal, ClipViewer)) or QApplication.activePopupWidget():
             self._refresh_timer.start()
         else:
             self.refresh()
@@ -202,6 +242,7 @@ class LibraryPage(Page):
         self._clips = self.database.existing_clips()
         self._fill_tree()
         self._fill()
+        self._show_tiktok_waiting()
 
     def _folder(self) -> tuple[str, str]:
         item = self.tree.currentItem()
@@ -255,6 +296,7 @@ class LibraryPage(Page):
             else "Клипов пока нет. Запустите анализ на «Доске»."
         )
         self.grid.show_clips(clips)
+        self._selection_changed()
         self._show_statistics(streamer)
 
     def _show_statistics(self, streamer: str) -> None:
@@ -272,11 +314,43 @@ class LibraryPage(Page):
     # --- действия с выбранным клипом
 
     def _selected(self) -> tuple[int, Path] | None:
-        item = self.grid.currentItem()
-        if item is None:
-            self.status.setText("Сначала выберите клип в списке.")
+        """Клип для действия, которое возможно только с одним."""
+        items = self.grid.selectedItems()
+        if len(items) != 1:
+            self.status.setText("Для этого действия выберите один клип." if items
+                                else "Сначала выберите клип в списке.")
             return None
-        return item.data(ID_ROLE), Path(item.data(PATH_ROLE))
+        return items[0].data(ID_ROLE), Path(items[0].data(PATH_ROLE))
+
+    def _selection_changed(self) -> None:
+        count = len(self.grid.selectedItems())
+        self.many.setText(f"Выбрано: {count}")
+        for widget in (self.many, self.many_yes, self.many_no):
+            widget.setVisible(count > 1)
+
+    def rate_selected(self, liked: bool) -> None:
+        """Один ответ сразу всем выбранным клипам."""
+        ids = self.grid.selected_ids()
+        if not ids:
+            return
+        reasons: tuple[str, ...] = ()
+        if not liked:
+            dialog = ReasonsDialog((), self)
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            reasons = dialog.reasons()
+        try:
+            for clip_id in ids:
+                self.database.set_feedback(clip_id, liked, reasons)
+        except sqlite3.Error:
+            log.exception("Не удалось сохранить ответы")
+            self.status.setText("Не удалось сохранить ответы, повторите.")
+            return
+        for row in range(self.grid.count()):
+            if self.grid.item(row).data(ID_ROLE) in ids:
+                self.grid.card(row).rating.reload()
+        self._rated()
+        self.status.setText(f"Ответ «{'Да' if liked else 'Нет'}» записан, клипов: {len(ids)}.")
 
     def view(self) -> None:
         if chosen := self._selected():
@@ -314,6 +388,7 @@ class LibraryPage(Page):
             defaultButton=QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
+        self._uploading = True
         self.tiktok_button.setEnabled(False)
         self.status.setText("Отправляю в TikTok…")
         self.progress.setRange(0, 100)
@@ -372,6 +447,7 @@ class LibraryPage(Page):
         if video is None and (not ffmpeg or not ffprobe):
             self.status.setText("FFmpeg не найден.")
             return
+        self._uploading = True
         self.tiktok_button.setEnabled(False)
         self.status.setText("Готовлю видео без пресета…" if video is None else "Отправляю в TikTok…")
         self.progress.setRange(0, 0 if video is None else 100)
@@ -392,10 +468,43 @@ class LibraryPage(Page):
 
         self._upload = run_in_background(job, self._tiktok_finished, self._tiktok_finished)
 
+    def _show_tiktok_waiting(self) -> None:
+        folder = self.database.path.parent
+        listed = tiktok.names(tiktok.load(folder))
+        pending = sum(r.get("account") in listed for r in tiktok.waiting(folder))
+        self.tiktok_info.setText(f"Ждут доставки в TikTok: {pending}" if pending else "")
+
+    def _check_tiktok(self) -> None:
+        self._show_tiktok_waiting()  # заодно: слишком старые перестают ждать
+        folder = self.database.path.parent
+        if self._tracking or not self.tiktok_button.isEnabled() or not tiktok.waiting(folder):
+            return
+        self._tracking = run_in_background(
+            tiktok.check_waiting, self._tracked, self._track_failed, folder)
+
+    def _tracked(self, rows: list) -> None:
+        self._tracking = None
+        self._show_tiktok_waiting()
+        messages = []
+        for row in rows:
+            name = row.get("name") or "клип"
+            if row["status"] == "FAILED":
+                messages.append(f"TikTok отклонил «{name}»: {row['reason'] or 'без причины'}.")
+            else:
+                minutes = int((time.time() - row["sent"]) // 60)
+                ago = f"{minutes // 60} ч {minutes % 60} мин" if minutes >= 60 else f"{minutes} мин"
+                messages.append(f"Черновик «{name}» в TikTok (отправлен {ago} назад).")
+        if messages:
+            self.status.setText(" ".join(messages))
+
+    def _track_failed(self, _message: str) -> None:
+        self._tracking = None  # причина уже в журнале, попробуем через минуту
+
     def _show_progress(self, percent: int) -> None:
         if self.tiktok_button.isEnabled():  # запоздавший сигнал после конца отправки
             return
         if percent >= 100:  # файл передан; сколько TikTok будет его разбирать, неизвестно
+            self._uploading = False  # дальше закрытие ничего не теряет: проверим после запуска
             self.progress.setRange(0, 0)
             self.status.setText("TikTok обрабатывает видео…")
         else:
@@ -404,9 +513,11 @@ class LibraryPage(Page):
             self.status.setText("Отправляю в TikTok…")
 
     def _tiktok_finished(self, message: str) -> None:
+        self._uploading = False
         self.tiktok_button.setEnabled(True)
         self.progress.hide()
         self.status.setText(message)
+        self._show_tiktok_waiting()
 
     def save_report(self) -> None:
         desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
@@ -442,8 +553,38 @@ class LibraryPage(Page):
         if reason:
             self.status.setText(reason)
             return
+        if self.settings.current.new_editor:
+            self.open_studio(chosen[0])
+            return
         ClipEditor(self.settings, self.database, self.presets, chosen[0], self).exec()
         self.refresh()
+
+    def open_studio(self, clip_id: int) -> None:
+        """Новый редактор — отдельное окно: программа и анализ эфира остаются доступны."""
+        editor = self.editors.get(clip_id)
+        if editor is None:
+            editor = StudioEditor(self.settings, self.database, self.presets, clip_id,
+                                  self.render_slots)
+            editor.saved.connect(self.schedule_refresh)
+            editor.closed.connect(self._retire_editor)
+            self.editors[clip_id] = editor
+        editor.present(self.window())
+
+    def _retire_editor(self, clip_id: int) -> None:
+        editor = self.editors.pop(clip_id, None)
+
+        def drop() -> None:  # ждём фоновые чтения: их сигналы идут в это окно
+            if editor.reading:
+                QTimer.singleShot(200, drop)
+            else:
+                editor.deleteLater()
+
+        if editor is not None:
+            drop()
+
+    def close_editors(self) -> None:
+        for editor in list(self.editors.values()):
+            editor.shutdown()
 
     def _start_file(self, path: Path) -> None:
         try:
@@ -479,28 +620,40 @@ class LibraryPage(Page):
         self.refresh()
 
     def delete(self) -> None:
-        if not (chosen := self._selected()):
+        paths = [Path(item.data(PATH_ROLE)) for item in self.grid.selectedItems()]
+        if not paths:
+            self.status.setText("Сначала выберите клип в списке.")
             return
-        answer = QMessageBox.question(
-            self, "Удалить клип", f"Переместить «{chosen[1].name}» в корзину?"
-        )
+        what = f"«{paths[0].name}»" if len(paths) == 1 else f"выбранные клипы ({len(paths)})"
+        answer = QMessageBox.question(self, "Удалить", f"Переместить {what} в корзину?")
         if answer == QMessageBox.StandardButton.Yes:
-            self.delete_file(chosen[1])
+            self.delete_files(paths)
 
-    def delete_file(self, path: Path) -> None:
+    def delete_files(self, paths: list[Path]) -> None:
         """В корзину, а не насовсем: ответ о клипе остаётся для обучения, файл можно вернуть."""
-        clips = self.database.existing_clips()
-        clip = next((c for c in clips if c["file_path"] == str(path)), None)
-        if not QFile.moveToTrash(str(path)):
-            self.status.setText("Не удалось переместить файл в корзину: возможно, он открыт.")
-            return
-        # Свой исходный фрагмент уходит следом, если им не пользуется другой клип.
-        if clip and clip["source_owned"] and not any(
-            c["id"] != clip["id"] and c["source_path"] == clip["source_path"] for c in clips
-        ):
-            QFile.moveToTrash(clip["source_path"])
-        self.status.setText(f"{path.name} перемещён в корзину.")
-        self.refresh()
+        moved, failed = [], 0
+        for path in paths:
+            clips = self.database.existing_clips()
+            clip = next((c for c in clips if c["file_path"] == str(path)), None)
+            if not QFile.moveToTrash(str(path)):
+                failed += 1
+                continue
+            moved.append(path)
+            # Свой исходный фрагмент уходит следом, если им не пользуется другой клип.
+            if clip and clip["source_owned"] and not any(
+                c["id"] != clip["id"] and c["source_path"] == clip["source_path"] for c in clips
+            ):
+                QFile.moveToTrash(clip["source_path"])
+        if len(paths) == 1:
+            message = (f"{paths[0].name} перемещён в корзину." if moved else
+                       "Не удалось переместить файл в корзину: возможно, он открыт.")
+        else:
+            message = f"Перемещено в корзину: {len(moved)}."
+            if failed:
+                message += f" Не удалось: {failed}, возможно, файлы открыты."
+        self.status.setText(message)
+        if moved:
+            self.refresh()
 
     def add_banner(self) -> None:
         if self._task:

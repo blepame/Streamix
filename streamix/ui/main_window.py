@@ -47,6 +47,7 @@ class MainWindow(QMainWindow):
         self.presets_page = PresetsPage(settings, presets)
         self.presets_page.set_data_root(database.path.parent)
         self.library_page = LibraryPage(database, settings, presets)
+        self.library_page.render_slots = self.analysis.live.render_slots
         pages = (
             ("Доска", self.dashboard),
             ("Анализируй", self.analysis),
@@ -71,7 +72,9 @@ class MainWindow(QMainWindow):
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidget(page)
             self.stack.addWidget(scroll)
-        self.updater = Updater(self, lambda: self.analysis.busy or self.library_page.busy)
+        self.updater = Updater(self, lambda: (
+            self.analysis.busy or self.library_page.busy or self.library_page.uploading
+        ))
         self.version_box = VersionBox(self.updater.can_install)
         if not settings.current.check_updates:
             self.version_box.show_state("off")
@@ -242,6 +245,25 @@ class MainWindow(QMainWindow):
             ) != buttons.Yes:
                 event.ignore()
                 return
+        if self.library_page.uploading and self.isVisible():
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(
+                self, APP_NAME,
+                "Идёт отправка в TikTok. Если закрыть программу, она прервётся. Закрыть?",
+                defaultButton=buttons.No,
+            ) != buttons.Yes:
+                event.ignore()
+                return
+        if self.library_page.rendering and self.isVisible():
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(
+                self, APP_NAME,
+                "Редактор ещё сохраняет клип. Прервать сохранение и закрыть программу?",
+                defaultButton=buttons.No,
+            ) != buttons.Yes:
+                event.ignore()
+                return
+        self.library_page.close_editors()
         # Дожидаемся остановки FFmpeg, чтобы не остался процесс и временный файл.
         self.updater.shutdown()
         self.speech.shutdown()

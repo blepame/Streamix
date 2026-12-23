@@ -11,9 +11,11 @@ from streamix.media.probe import MediaError
 from streamix.media.runner import Cancelled
 
 log = logging.getLogger(__name__)
+LOW_PRIORITY = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
 
-def stream_ffmpeg(command: list[str], chunk_bytes: int, cancel: threading.Event) -> Iterator[bytes]:
+def stream_ffmpeg(command: list[str], chunk_bytes: int, cancel: threading.Event,
+                  low_priority: bool = False) -> Iterator[bytes]:
     """Команда должна писать сырые данные в pipe:1. Последняя порция может быть короче."""
     if cancel.is_set():
         raise Cancelled()
@@ -21,7 +23,8 @@ def stream_ffmpeg(command: list[str], chunk_bytes: int, cancel: threading.Event)
     with tempfile.TemporaryFile() as errors:
         try:
             process = subprocess.Popen(
-                full, stdout=subprocess.PIPE, stderr=errors, creationflags=NO_WINDOW
+                full, stdout=subprocess.PIPE, stderr=errors,
+                creationflags=NO_WINDOW | (LOW_PRIORITY if low_priority else 0),
             )
         except OSError as error:
             raise MediaError(f"Не удалось запустить FFmpeg: {error}") from error

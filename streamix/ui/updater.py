@@ -85,7 +85,7 @@ class Updater(QObject):
         if not self._ask(release):
             return
         if self.busy():
-            self._tell("Сначала дождитесь конца анализа или остановите его, "
+            self._tell("Сначала дождитесь конца анализа или отправки в TikTok, "
                        "затем нажмите «Обновить» внизу слева.")
             return
         self._download(release)
